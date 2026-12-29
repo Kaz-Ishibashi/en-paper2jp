@@ -78,6 +78,7 @@ export function splitWithMentions(
 export function buildAssetPlacementMap(
   assets: DocumentAsset[],
   mode: FigurePlacementMode,
+  visibleBlockIds?: Set<string>,
 ): {
   afterBlock: Map<string, DocumentAsset[]>;
   trailing: DocumentAsset[];
@@ -85,11 +86,20 @@ export function buildAssetPlacementMap(
   const afterBlock = new Map<string, DocumentAsset[]>();
   const trailing: DocumentAsset[] = [];
 
+  const isVisible = (id: string | null): id is string =>
+    Boolean(id && (!visibleBlockIds || visibleBlockIds.has(id)));
+
   for (const asset of assets) {
     const anchor =
       mode === "anchored"
-        ? asset.first_mention_block_id ?? asset.original_after_block_id
-        : asset.original_after_block_id;
+        ? isVisible(asset.first_mention_block_id)
+          ? asset.first_mention_block_id
+          : isVisible(asset.original_after_block_id)
+            ? asset.original_after_block_id
+            : null
+        : isVisible(asset.original_after_block_id)
+          ? asset.original_after_block_id
+          : null;
     if (anchor) {
       const list = afterBlock.get(anchor) ?? [];
       list.push(asset);

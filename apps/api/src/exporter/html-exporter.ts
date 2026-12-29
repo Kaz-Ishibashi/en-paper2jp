@@ -140,7 +140,7 @@ function renderAssetHtml(
   const bodyHtml =
     asset.kind === "figure"
       ? imageDataUri
-        ? `<div class="figure-frame"><img src="${imageDataUri}" alt="${escapeHtml(asset.label)}" loading="lazy" data-open-asset="${escapeHtml(asset.id)}" /></div>`
+        ? `<div class="figure-frame"><img src="${imageDataUri}" alt="${escapeHtml(asset.label)}" data-open-asset="${escapeHtml(asset.id)}" /></div>`
         : `<div class="figure-empty">画像データなし（${escapeHtml(asset.label)}）</div>`
       : renderTableHtml(asset);
 
@@ -202,6 +202,15 @@ function renderTableHtml(asset: DocumentAsset): string {
 }
 
 function renderBlockHtml(block: DocumentBlock): string {
+  if (block.id === "b_front") {
+    return `
+      <details class="references-panel" style="margin: 0 0 1.25rem;" id="b_front">
+        <summary>著者・所属・書誌情報（原文）</summary>
+        <div style="margin-top: 0.65rem; font-family: var(--font-serif); font-size: 0.85rem; color: var(--ink-muted); white-space: pre-line; line-height: 1.6;">${escapeHtml(block.source_en)}</div>
+      </details>
+    `;
+  }
+
   if (block.kind === "heading") {
     const lvl = Math.min(4, Math.max(2, block.level ?? 2));
     return `
@@ -251,29 +260,38 @@ export async function exportPaperToStandaloneHtml(
     imageUriMap.set(asset.id, await loadImageDataUri(storage, doc.paper_id, asset));
   }
 
+  const bodyBlocks = doc.blocks.filter((b) => b.kind !== "reference");
+  const refBlocks = doc.blocks.filter((b) => b.kind === "reference");
+  const bodyBlockIds = new Set(bodyBlocks.map((b) => b.id));
+
   const anchoredAfter = new Map<string, DocumentAsset[]>();
   const originalAfter = new Map<string, DocumentAsset[]>();
-  const unplacedAssets: DocumentAsset[] = [];
+  const unplacedAnchoredAssets: DocumentAsset[] = [];
+  const unplacedOriginalAssets: DocumentAsset[] = [];
 
   for (const asset of doc.assets) {
-    const anchoredKey = asset.first_mention_block_id ?? asset.original_after_block_id;
+    const anchoredKey =
+      asset.first_mention_block_id && bodyBlockIds.has(asset.first_mention_block_id)
+        ? asset.first_mention_block_id
+        : asset.original_after_block_id && bodyBlockIds.has(asset.original_after_block_id)
+          ? asset.original_after_block_id
+          : null;
     if (anchoredKey) {
       const list = anchoredAfter.get(anchoredKey) ?? [];
       list.push(asset);
       anchoredAfter.set(anchoredKey, list);
     } else {
-      unplacedAssets.push(asset);
+      unplacedAnchoredAssets.push(asset);
     }
 
-    if (asset.original_after_block_id) {
+    if (asset.original_after_block_id && bodyBlockIds.has(asset.original_after_block_id)) {
       const origList = originalAfter.get(asset.original_after_block_id) ?? [];
       origList.push(asset);
       originalAfter.set(asset.original_after_block_id, origList);
+    } else {
+      unplacedOriginalAssets.push(asset);
     }
   }
-
-  const bodyBlocks = doc.blocks.filter((b) => b.kind !== "reference");
-  const refBlocks = doc.blocks.filter((b) => b.kind === "reference");
 
   const tocHtml = doc.sections
     .filter((s) => !s.is_references)
@@ -301,9 +319,14 @@ export async function exportPaperToStandaloneHtml(
     }
   }
 
-  for (const asset of unplacedAssets) {
+  for (const asset of unplacedAnchoredAssets) {
     renderedBlocks.push(
       renderAssetHtml(asset, imageUriMap.get(asset.id) ?? null, "placement-anchored", "末尾に配置"),
+    );
+  }
+  for (const asset of unplacedOriginalAssets) {
+    renderedBlocks.push(
+      renderAssetHtml(asset, imageUriMap.get(asset.id) ?? null, "placement-original", "元の出現順（参考文献後）"),
     );
   }
 
@@ -319,6 +342,8 @@ export async function exportPaperToStandaloneHtml(
     `
       : "";
 
+  // Reuse inline <img src="data:..."> from the DOM in the lightbox modal instead of
+  // duplicating multi-hundred-KB Base64 PNG strings inside JS JSON.
   const modalAssetsPayload = JSON.stringify(
     doc.assets.map((asset) => ({
       id: asset.id,
@@ -327,7 +352,6 @@ export async function exportPaperToStandaloneHtml(
       page: asset.page,
       caption_en: asset.caption_en,
       caption_ja: asset.caption_ja,
-      imageDataUri: imageUriMap.get(asset.id) ?? null,
       tableHtml: asset.kind === "table" ? renderTableHtml(asset) : "",
     })),
   ).replace(/</g, "\\u003c");
@@ -810,11 +834,14 @@ export async function exportPaperToStandaloneHtml(
         if (!asset) return;
         modalTitle.textContent = asset.label + ' (p.' + asset.page + ')';
         modalBody.innerHTML = '';
-        if (asset.kind === 'figure' && asset.imageDataUri) {
-          var img = document.createElement('img');
-          img.src = asset.imageDataUri;
-          img.alt = asset.label;
-          modalBody.appendChild(img);
+        if (asset.kind === 'figure') {
+          var sourceImg = document.querySelector('img[data-open-asset="' + id + '"]');
+          if (sourceImg && sourceImg.src) {
+            var img = document.createElement('img');
+            img.src = sourceImg.src;
+            img.alt = asset.label;
+            modalBody.appendChild(img);
+          }
         } else if (asset.kind === 'table' && asset.tableHtml) {
           var wrap = document.createElement('div');
           wrap.innerHTML = asset.tableHtml;

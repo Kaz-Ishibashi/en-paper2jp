@@ -44,7 +44,8 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
 
   const placement = useMemo(() => {
     if (!doc) return { afterBlock: new Map<string, DocumentAsset[]>(), trailing: [] as DocumentAsset[] };
-    return buildAssetPlacementMap(doc.assets, figureMode);
+    const bodyIds = new Set(doc.blocks.filter((b) => b.kind !== "reference").map((b) => b.id));
+    return buildAssetPlacementMap(doc.assets, figureMode, bodyIds);
   }, [doc, figureMode]);
 
   function openAssetById(assetId: string) {
@@ -53,6 +54,30 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
   }
 
   function renderBlock(block: DocumentBlock) {
+    if (block.id === "b_front") {
+      return (
+        <details
+          className="references-box"
+          id="b_front"
+          style={{ margin: "0 0 1.25rem" }}
+        >
+          <summary>著者・所属・書誌情報（原文）</summary>
+          <div
+            style={{
+              marginTop: "0.65rem",
+              fontFamily: "var(--font-serif)",
+              fontSize: "0.85rem",
+              color: "var(--ink-muted)",
+              whiteSpace: "pre-line",
+              lineHeight: 1.6,
+            }}
+          >
+            {block.source_en}
+          </div>
+        </details>
+      );
+    }
+
     if (block.kind === "heading") {
       const HeadingTag = block.level && block.level >= 2 ? "h3" : "h2";
       return (

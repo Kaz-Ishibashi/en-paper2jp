@@ -143,6 +143,8 @@ describe("exportPaperToStandaloneHtml", () => {
       expect(html).toContain("data:image/png;base64,");
       expect(html).toContain("<math");
       expect(html).toContain("言及箇所の直下に配置");
+      expect(html).toContain("placement-original");
+      expect(html).not.toContain('"imageDataUri"');
       expect(html).toContain("data-set-figures");
       expect(html).toContain("References（原文・翻訳対象外 / 1 件）");
       expect(html).not.toContain("<script>alert(1)</script>");
@@ -151,6 +153,52 @@ describe("exportPaperToStandaloneHtml", () => {
       // Zero external CDN script or stylesheet tags
       expect(html).not.toMatch(/<script[^>]+src=["']https?:\/\//i);
       expect(html).not.toMatch(/<link[^>]+href=["']https?:\/\//i);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("renders collapsed b_front block as a details element", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "paper2jp-front-"));
+    try {
+      const storage = new LocalVolumeStorage(tmpDir);
+      const doc: DocumentIR = {
+        schema_version: "1.0",
+        paper_id: "p_front",
+        metadata: {
+          title_en: "Front Matter Test",
+          title_ja: "前付けテスト",
+          abstract_en: "Abstract.",
+          abstract_ja: "要旨。",
+          page_count: 1,
+          parser_backend: "docling",
+          translator_backend: "mock",
+          translation_model: "mock-plamo-3",
+          translation_style: "plain",
+        },
+        sections: [],
+        blocks: [
+          {
+            id: "b_front",
+            order: 0,
+            kind: "paragraph",
+            level: null,
+            section_id: null,
+            page: 1,
+            source_en: "Jane Doe\nUniversity Hospital",
+            target_ja: "Jane Doe\nUniversity Hospital",
+            latex: null,
+            skip_translation: true,
+            mentions: [],
+          },
+        ],
+        assets: [],
+      };
+      const html = await exportPaperToStandaloneHtml(doc, storage);
+      expect(html).toContain('<details class="references-panel"');
+      expect(html).toContain('id="b_front"');
+      expect(html).toContain("著者・所属・書誌情報（原文）");
+      expect(html).toContain("Jane Doe\nUniversity Hospital");
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

@@ -55,5 +55,10 @@ describe("reader-helpers", () => {
     const original = buildAssetPlacementMap(assets, "original");
     expect(original.afterBlock.get("b_5")?.[0]?.id).toBe("fig_1");
     expect(original.afterBlock.get("b_2")).toBeUndefined();
+
+    // When b_5 is a reference block omitted from body blocks, asset must go to trailing.
+    const originalFiltered = buildAssetPlacementMap(assets, "original", new Set(["b_1", "b_2"]));
+    expect(originalFiltered.afterBlock.size).toBe(0);
+    expect(originalFiltered.trailing.map((a) => a.id)).toEqual(["fig_1"]);
   });
 });
