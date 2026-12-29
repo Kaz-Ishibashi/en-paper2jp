@@ -57,14 +57,18 @@ export function buildRouteUrl(route: AppRoute): string {
   return qs ? `/?${qs}` : "/";
 }
 
+export function canNavigateBackInApp(): boolean {
+  return Boolean((window.history.state as { fromApp?: boolean } | null)?.fromApp);
+}
+
 export function navigateTo(route: AppRoute, options?: { replace?: boolean }): void {
   const url = buildRouteUrl(route);
   const current = window.location.pathname + window.location.search;
   if (url === current) return;
   if (options?.replace) {
-    window.history.replaceState(null, "", url);
+    window.history.replaceState({ fromApp: canNavigateBackInApp() }, "", url);
   } else {
-    window.history.pushState(null, "", url);
+    window.history.pushState({ fromApp: true }, "", url);
   }
   window.dispatchEvent(new PopStateEvent("popstate"));
 }

@@ -6,7 +6,7 @@ import { GlossaryView } from "./components/GlossaryView";
 import { LibraryView } from "./components/LibraryView";
 import { ReaderView } from "./components/ReaderView";
 import { TopNav } from "./components/TopNav";
-import { navigateTo, parseRoute, type AppRoute } from "./lib/router";
+import { canNavigateBackInApp, navigateTo, parseRoute, type AppRoute } from "./lib/router";
 
 const ACTIVE_STATUSES = new Set(["queued", "parsing", "translating"]);
 
@@ -33,6 +33,7 @@ export function App() {
       prevStatusRef.current.clear();
       prevUserIdRef.current = null;
       queryClient.setQueryData(["me"], null);
+      navigateTo({ kind: "library", scope: "mine", q: "", tag: "", fav: false }, { replace: true });
     });
     return () => setUnauthorizedHandler(null);
   }, [queryClient]);
@@ -170,9 +171,10 @@ export function App() {
     return (
       <>
         <ReaderView
+          key={route.paperId}
           paperId={route.paperId}
           onBack={() => {
-            if (window.history.length > 1) {
+            if (canNavigateBackInApp()) {
               window.history.back();
             } else {
               navigateTo({ kind: "library", scope: "mine", q: "", tag: "", fav: false });

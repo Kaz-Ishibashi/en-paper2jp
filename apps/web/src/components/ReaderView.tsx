@@ -120,8 +120,17 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
     },
   });
 
+  const paperMeta = paperMetaQuery.data;
+  const isDocReadable = Boolean(
+    paperMeta &&
+      (paperMeta.status === "ready" ||
+        (paperMeta.status === "translating" && paperMeta.partialReady)),
+  );
+
   const docQuery = useQuery({
     queryKey: ["paper-document", paperId],
+    enabled: isDocReadable,
+    retry: false,
     queryFn: async () => {
       const res = await api.api.papers[":id"].document.$get({
         param: { id: paperId },
@@ -152,7 +161,6 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
     },
   });
 
-  const paperMeta = paperMetaQuery.data;
   const isOwner = paperMeta?.isOwner ?? false;
   const isPartial = Boolean(docQuery.data?.partial);
   const doc = docQuery.data?.document;
@@ -317,6 +325,22 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
     },
     onError: (err) => {
       setRetranslateError(err instanceof Error ? err.message : "再翻訳の開始に失敗しました");
+    },
+  });
+
+  const retryFailedPaperMutation = useMutation({
+    mutationFn: async () => {
+      const res = await api.api.papers[":id"].retranslate.$post({
+        param: { id: paperId },
+        json: {},
+      });
+      if (!res.ok) throw new Error(await readApiError(res, "再試行の開始に失敗しました"));
+      return res.json();
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["paper-meta", paperId] });
+      void queryClient.invalidateQueries({ queryKey: ["papers"] });
+      void queryClient.invalidateQueries({ queryKey: ["papers-monitor"] });
     },
   });
 
@@ -726,6 +750,99 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
           )}
         </div>
         {!block.skip_translation && renderBlockToolsAndNote(block, true)}
+      </div>
+    );
+  }
+
+  if (paperMetaQuery.isLoading) {
+    return (
+      <div className="reader-shell">
+        <div className="workspace-container">
+          <div className="empty-state">論文情報を読み込み中...</div>
+        </div>
+      </div>
+    );
+  }
+
+  if (paperMetaQuery.isError) {
+    return (
+      <div className="reader-shell">
+        <div className="workspace-container">
+          <button type="button" className="btn btn-sm" onClick={onBack} style={{ marginBottom: "1rem" }}>
+            ← ライブラリに戻る
+          </button>
+          <div className="error-banner">
+            {(paperMetaQuery.error as Error | null)?.message ?? "論文情報を読み込めませんでした。"}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (paperMeta && !isDocReadable) {
+    const job = paperMeta.latestJob;
+    const isParsing = paperMeta.status === "parsing";
+    const isIndeterminate =
+      paperMeta.status === "queued" || (isParsing && (!job || job.progressTotal <= 1));
+    const pct =
+      job && job.progressTotal > 0
+        ? Math.min(100, Math.round((job.progressCurrent / job.progressTotal) * 100))
+        : 0;
+
+    return (
+      <div className="reader-shell">
+        <div className="workspace-container">
+          <button type="button" className="btn btn-sm" onClick={onBack} style={{ marginBottom: "1rem" }}>
+            ← ライブラリに戻る
+          </button>
+          <h1 style={{ margin: "0 0 0.75rem", fontSize: "1.35rem" }}>{paperMeta.title}</h1>
+          {paperMeta.status === "failed" ? (
+            <>
+              <div className="error-banner" style={{ marginBottom: "1rem" }}>
+                {paperMeta.errorMessage || "処理中にエラーが発生しました。再試行してください。"}
+              </div>
+              {retryFailedPaperMutation.isError && (
+                <div className="error-banner" style={{ marginBottom: "1rem" }}>
+                  {(retryFailedPaperMutation.error as Error).message}
+                </div>
+              )}
+              {paperMeta.isOwner && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={retryFailedPaperMutation.isPending}
+                  onClick={() => retryFailedPaperMutation.mutate()}
+                >
+                  {retryFailedPaperMutation.isPending ? "再試行を送信中..." : "再試行"}
+                </button>
+              )}
+            </>
+          ) : (
+            <div className="empty-state" style={{ textAlign: "left" }}>
+              <div className="progress-wrap" style={{ marginTop: 0 }}>
+                <div className="progress-track">
+                  <div
+                    className={`progress-fill ${isIndeterminate ? "indeterminate" : ""}`}
+                    style={{ width: isIndeterminate ? undefined : `${pct}%` }}
+                  />
+                </div>
+                <div className="progress-caption">
+                  <span>{job?.stageMessage || "翻訳を準備中..."}</span>
+                  <span>
+                    {isIndeterminate
+                      ? isParsing
+                        ? "構造解析中..."
+                        : "待機中"
+                      : `${job?.progressCurrent ?? 0} / ${job?.progressTotal ?? 0} (${pct}%)`}
+                  </span>
+                </div>
+              </div>
+              <p style={{ margin: "0.75rem 0 0", fontSize: "0.88rem", color: "var(--ink-muted)" }}>
+                先頭セクションの翻訳が完了すると自動的にリーダーが開きます。
+              </p>
+            </div>
+          )}
+        </div>
       </div>
     );
   }
