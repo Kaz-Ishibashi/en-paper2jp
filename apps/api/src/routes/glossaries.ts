@@ -1,5 +1,5 @@
 import { zValidator } from "@hono/zod-validator";
-import { and, asc, desc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import {
   CreateGlossaryEntryInputSchema,
@@ -10,7 +10,9 @@ import {
   type Visibility,
 } from "@en-paper2jp/schema";
 import { requireAuth, type AppBindings } from "../auth/middleware.js";
-import { glossaries, glossaryEntries } from "../db/schema.js";
+import { glossaries, glossaryEntries, users } from "../db/schema.js";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const PRESET_DATA: Record<
   "stem_ai" | "medical_clinical",
@@ -65,15 +67,32 @@ const PRESET_DATA: Record<
   },
 };
 
+function canReadGlossary(
+  row: { userId: string; visibility: string },
+  userId: string,
+): boolean {
+  return row.userId === userId || row.visibility === "lab";
+}
+
 export const glossaryRoutes = new Hono<AppBindings>()
   .use("*", requireAuth)
   .get("/", async (c) => {
     const db = c.get("db");
     const user = c.get("user");
+    const scope = c.req.query("scope") ?? "all";
+
+    const whereCond =
+      scope === "mine"
+        ? eq(glossaries.userId, user.id)
+        : scope === "lab"
+          ? eq(glossaries.visibility, "lab")
+          : or(eq(glossaries.userId, user.id), eq(glossaries.visibility, "lab"));
 
     const rows = await db
       .select({
         id: glossaries.id,
+        userId: glossaries.userId,
+        ownerName: users.displayName,
         name: glossaries.name,
         domain: glossaries.domain,
         description: glossaries.description,
@@ -83,9 +102,10 @@ export const glossaryRoutes = new Hono<AppBindings>()
         entryCount: sql<number>`count(${glossaryEntries.id})::int`,
       })
       .from(glossaries)
+      .innerJoin(users, eq(glossaries.userId, users.id))
       .leftJoin(glossaryEntries, eq(glossaryEntries.glossaryId, glossaries.id))
-      .where(eq(glossaries.userId, user.id))
-      .groupBy(glossaries.id)
+      .where(whereCond)
+      .groupBy(glossaries.id, users.displayName)
       .orderBy(desc(glossaries.updatedAt));
 
     return c.json({
@@ -95,6 +115,9 @@ export const glossaryRoutes = new Hono<AppBindings>()
         domain: row.domain as GlossaryDomain,
         description: row.description,
         visibility: row.visibility as Visibility,
+        ownerId: row.userId,
+        ownerName: row.ownerName,
+        isOwner: row.userId === user.id,
         entryCount: Number(row.entryCount),
         createdAt: row.createdAt.toISOString(),
         updatedAt: row.updatedAt.toISOString(),
@@ -113,7 +136,7 @@ export const glossaryRoutes = new Hono<AppBindings>()
         name: input.name,
         domain: input.domain,
         description: input.description,
-        visibility: "private",
+        visibility: input.visibility ?? "private",
       })
       .returning();
 
@@ -129,6 +152,9 @@ export const glossaryRoutes = new Hono<AppBindings>()
           domain: created.domain as GlossaryDomain,
           description: created.description,
           visibility: created.visibility as Visibility,
+          ownerId: user.id,
+          ownerName: user.displayName,
+          isOwner: true,
           entryCount: 0,
           createdAt: created.createdAt.toISOString(),
           updatedAt: created.updatedAt.toISOString(),
@@ -180,6 +206,9 @@ export const glossaryRoutes = new Hono<AppBindings>()
           domain: created.domain as GlossaryDomain,
           description: created.description,
           visibility: created.visibility as Visibility,
+          ownerId: user.id,
+          ownerName: user.displayName,
+          isOwner: true,
           entryCount: insertedEntries.length,
           createdAt: created.createdAt.toISOString(),
           updatedAt: created.updatedAt.toISOString(),
@@ -201,16 +230,29 @@ export const glossaryRoutes = new Hono<AppBindings>()
     const db = c.get("db");
     const user = c.get("user");
     const id = c.req.param("id");
-
-    const rows = await db
-      .select()
-      .from(glossaries)
-      .where(and(eq(glossaries.id, id), eq(glossaries.userId, user.id)))
-      .limit(1);
-    const glossary = rows[0];
-    if (!glossary) {
+    if (!UUID_RE.test(id)) {
       return c.json({ error: "用語集が見つかりません" }, 404);
     }
+
+    const rows = await db
+      .select({
+        glossary: glossaries,
+        ownerName: users.displayName,
+      })
+      .from(glossaries)
+      .innerJoin(users, eq(glossaries.userId, users.id))
+      .where(
+        and(
+          eq(glossaries.id, id),
+          or(eq(glossaries.userId, user.id), eq(glossaries.visibility, "lab")),
+        ),
+      )
+      .limit(1);
+    const row = rows[0];
+    if (!row) {
+      return c.json({ error: "用語集が見つかりません" }, 404);
+    }
+    const { glossary, ownerName } = row;
 
     const entries = await db
       .select()
@@ -225,6 +267,9 @@ export const glossaryRoutes = new Hono<AppBindings>()
         domain: glossary.domain as GlossaryDomain,
         description: glossary.description,
         visibility: glossary.visibility as Visibility,
+        ownerId: glossary.userId,
+        ownerName,
+        isOwner: glossary.userId === user.id,
         entryCount: entries.length,
         createdAt: glossary.createdAt.toISOString(),
         updatedAt: glossary.updatedAt.toISOString(),
@@ -243,7 +288,23 @@ export const glossaryRoutes = new Hono<AppBindings>()
     const db = c.get("db");
     const user = c.get("user");
     const id = c.req.param("id");
+    if (!UUID_RE.test(id)) {
+      return c.json({ error: "用語集が見つかりません" }, 404);
+    }
     const input = c.req.valid("json");
+
+    const existingRows = await db
+      .select({ userId: glossaries.userId, visibility: glossaries.visibility })
+      .from(glossaries)
+      .where(eq(glossaries.id, id))
+      .limit(1);
+    const existing = existingRows[0];
+    if (!existing || !canReadGlossary(existing, user.id)) {
+      return c.json({ error: "用語集が見つかりません" }, 404);
+    }
+    if (existing.userId !== user.id) {
+      return c.json({ error: "この操作は所有者のみ実行できます" }, 403);
+    }
 
     const [updated] = await db
       .update(glossaries)
@@ -251,6 +312,7 @@ export const glossaryRoutes = new Hono<AppBindings>()
         ...(input.name !== undefined ? { name: input.name } : {}),
         ...(input.domain !== undefined ? { domain: input.domain } : {}),
         ...(input.description !== undefined ? { description: input.description } : {}),
+        ...(input.visibility !== undefined ? { visibility: input.visibility } : {}),
         updatedAt: new Date(),
       })
       .where(and(eq(glossaries.id, id), eq(glossaries.userId, user.id)))
@@ -267,6 +329,9 @@ export const glossaryRoutes = new Hono<AppBindings>()
         domain: updated.domain as GlossaryDomain,
         description: updated.description,
         visibility: updated.visibility as Visibility,
+        ownerId: updated.userId,
+        ownerName: user.displayName,
+        isOwner: true,
         updatedAt: updated.updatedAt.toISOString(),
       },
     });
@@ -275,6 +340,22 @@ export const glossaryRoutes = new Hono<AppBindings>()
     const db = c.get("db");
     const user = c.get("user");
     const id = c.req.param("id");
+    if (!UUID_RE.test(id)) {
+      return c.json({ error: "用語集が見つかりません" }, 404);
+    }
+
+    const existingRows = await db
+      .select({ userId: glossaries.userId, visibility: glossaries.visibility })
+      .from(glossaries)
+      .where(eq(glossaries.id, id))
+      .limit(1);
+    const existing = existingRows[0];
+    if (!existing || !canReadGlossary(existing, user.id)) {
+      return c.json({ error: "用語集が見つかりません" }, 404);
+    }
+    if (existing.userId !== user.id) {
+      return c.json({ error: "この操作は所有者のみ実行できます" }, 403);
+    }
 
     const [deleted] = await db
       .delete(glossaries)
@@ -293,15 +374,22 @@ export const glossaryRoutes = new Hono<AppBindings>()
       const db = c.get("db");
       const user = c.get("user");
       const glossaryId = c.req.param("id");
+      if (!UUID_RE.test(glossaryId)) {
+        return c.json({ error: "用語集が見つかりません" }, 404);
+      }
       const input = c.req.valid("json");
 
       const parentRows = await db
-        .select({ id: glossaries.id })
+        .select({ userId: glossaries.userId, visibility: glossaries.visibility })
         .from(glossaries)
-        .where(and(eq(glossaries.id, glossaryId), eq(glossaries.userId, user.id)))
+        .where(eq(glossaries.id, glossaryId))
         .limit(1);
-      if (parentRows.length === 0) {
+      const parent = parentRows[0];
+      if (!parent || !canReadGlossary(parent, user.id)) {
         return c.json({ error: "用語集が見つかりません" }, 404);
+      }
+      if (parent.userId !== user.id) {
+        return c.json({ error: "この操作は所有者のみ実行できます" }, 403);
       }
 
       const [entry] = await db
@@ -350,14 +438,21 @@ export const glossaryRoutes = new Hono<AppBindings>()
     const user = c.get("user");
     const glossaryId = c.req.param("id");
     const entryId = c.req.param("entryId");
+    if (!UUID_RE.test(glossaryId) || !UUID_RE.test(entryId)) {
+      return c.json({ error: "用語が見つかりません" }, 404);
+    }
 
     const parentRows = await db
-      .select({ id: glossaries.id })
+      .select({ userId: glossaries.userId, visibility: glossaries.visibility })
       .from(glossaries)
-      .where(and(eq(glossaries.id, glossaryId), eq(glossaries.userId, user.id)))
+      .where(eq(glossaries.id, glossaryId))
       .limit(1);
-    if (parentRows.length === 0) {
+    const parent = parentRows[0];
+    if (!parent || !canReadGlossary(parent, user.id)) {
       return c.json({ error: "用語集が見つかりません" }, 404);
+    }
+    if (parent.userId !== user.id) {
+      return c.json({ error: "この操作は所有者のみ実行できます" }, 403);
     }
 
     const [deleted] = await db

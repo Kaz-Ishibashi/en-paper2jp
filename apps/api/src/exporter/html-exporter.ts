@@ -1,6 +1,7 @@
 import katex from "katex";
 import type {
   AssetMention,
+  BlockAnnotation,
   DocumentAsset,
   DocumentBlock,
   DocumentIR,
@@ -14,6 +15,43 @@ export function escapeHtml(input: string): string {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+function formatInlineNoteMarkdown(escaped: string): string {
+  return escaped
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,;:!?]|$)/g, "$1<em>$2</em>");
+}
+
+export function renderSafeNoteMarkdown(md: string): string {
+  const lines = escapeHtml(md.replace(/\r\n/g, "\n")).split("\n");
+  const out: string[] = [];
+  let inList = false;
+
+  for (const rawLine of lines) {
+    const bulletMatch = /^[-*]\s+(.*)$/.exec(rawLine);
+    if (bulletMatch) {
+      if (!inList) {
+        out.push("<ul>");
+        inList = true;
+      }
+      out.push(`<li>${formatInlineNoteMarkdown(bulletMatch[1] ?? "")}</li>`);
+      continue;
+    }
+
+    if (inList) {
+      out.push("</ul>");
+      inList = false;
+    }
+    if (rawLine.trim() === "") {
+      out.push('<div class="note-gap"></div>');
+    } else {
+      out.push(`<p>${formatInlineNoteMarkdown(rawLine)}</p>`);
+    }
+  }
+  if (inList) out.push("</ul>");
+  return out.join("");
 }
 
 function renderLatexToMathML(latex: string, displayMode: boolean): string {
@@ -201,7 +239,10 @@ function renderTableHtml(asset: DocumentAsset): string {
   return `<div class="table-scroll"><table class="paper-table">${thead}${tbody}</table></div>`;
 }
 
-function renderBlockHtml(block: DocumentBlock): string {
+function renderBlockHtml(
+  block: DocumentBlock,
+  annotation?: BlockAnnotation,
+): string {
   if (block.id === "b_front") {
     return `
       <details class="references-panel" style="margin: 0 0 1.25rem;" id="b_front">
@@ -211,14 +252,24 @@ function renderBlockHtml(block: DocumentBlock): string {
     `;
   }
 
+  const hlAttr =
+    annotation && annotation.color !== "none"
+      ? ` data-highlight="${escapeHtml(annotation.color)}"`
+      : "";
+  const noteHtml =
+    annotation && annotation.noteMd.trim()
+      ? `<aside class="block-note-card"><div class="block-note-label">研究メモ</div><div class="block-note-body">${renderSafeNoteMarkdown(annotation.noteMd)}</div></aside>`
+      : "";
+
   if (block.kind === "heading") {
     const lvl = Math.min(4, Math.max(2, block.level ?? 2));
     return `
-      <section class="block block-heading" id="${escapeHtml(block.id)}" data-page="${block.page}">
+      <section class="block block-heading" id="${escapeHtml(block.id)}" data-page="${block.page}"${hlAttr}>
         <div class="bilingual-pair">
           <div class="lang-en"><h${lvl}>${escapeHtml(block.source_en)}</h${lvl}></div>
           <div class="lang-ja"><h${lvl}>${escapeHtml(block.target_ja || block.source_en)}</h${lvl}></div>
         </div>
+        ${noteHtml}
       </section>
     `;
   }
@@ -226,27 +277,30 @@ function renderBlockHtml(block: DocumentBlock): string {
   if (block.kind === "formula") {
     const expr = block.latex ?? block.source_en;
     return `
-      <div class="block block-formula" id="${escapeHtml(block.id)}" data-page="${block.page}">
+      <div class="block block-formula" id="${escapeHtml(block.id)}" data-page="${block.page}"${hlAttr}>
         ${renderLatexToMathML(expr, true)}
+        ${noteHtml}
       </div>
     `;
   }
 
   if (block.kind === "code") {
     return `
-      <div class="block block-code" id="${escapeHtml(block.id)}" data-page="${block.page}">
+      <div class="block block-code" id="${escapeHtml(block.id)}" data-page="${block.page}"${hlAttr}>
         <pre><code>${escapeHtml(block.source_en)}</code></pre>
+        ${noteHtml}
       </div>
     `;
   }
 
   const cls = block.kind === "list_item" ? "block block-list-item" : "block block-paragraph";
   return `
-    <div class="${cls}" id="${escapeHtml(block.id)}" data-page="${block.page}">
+    <div class="${cls}" id="${escapeHtml(block.id)}" data-page="${block.page}"${hlAttr}>
       <div class="bilingual-pair">
         <div class="lang-en"><p>${renderEnWithMentions(block.source_en, block.mentions)}</p></div>
         <div class="lang-ja"><p>${renderJaWithMentions(block.target_ja || block.source_en, block.mentions)}</p></div>
       </div>
+      ${noteHtml}
     </div>
   `;
 }
@@ -254,11 +308,20 @@ function renderBlockHtml(block: DocumentBlock): string {
 export async function exportPaperToStandaloneHtml(
   doc: DocumentIR,
   storage: StorageAdapter,
+  annotations: BlockAnnotation[] = [],
 ): Promise<string> {
   const imageUriMap = new Map<string, string | null>();
   for (const asset of doc.assets) {
     imageUriMap.set(asset.id, await loadImageDataUri(storage, doc.paper_id, asset));
   }
+
+  const annotationByBlock = new Map<string, BlockAnnotation>();
+  for (const ann of annotations) {
+    if (ann.color !== "none" || ann.noteMd.trim() !== "") {
+      annotationByBlock.set(ann.blockId, ann);
+    }
+  }
+  const hasAnnotations = annotationByBlock.size > 0;
 
   const bodyBlocks = doc.blocks.filter((b) => b.kind !== "reference");
   const refBlocks = doc.blocks.filter((b) => b.kind === "reference");
@@ -303,7 +366,7 @@ export async function exportPaperToStandaloneHtml(
 
   const renderedBlocks: string[] = [];
   for (const block of bodyBlocks) {
-    renderedBlocks.push(renderBlockHtml(block));
+    renderedBlocks.push(renderBlockHtml(block, annotationByBlock.get(block.id)));
 
     for (const asset of anchoredAfter.get(block.id) ?? []) {
       const hint = asset.first_mention_block_id ? "言及箇所の直下に配置" : "元の出現順";
@@ -738,6 +801,63 @@ export async function exportPaperToStandaloneHtml(
       font-size: 0.82rem;
     }
     .modal-body img { max-width: 100%; height: auto; display: block; margin: 0 auto; }
+    .toggle-btn {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink-muted);
+      font: inherit;
+      font-size: 0.78rem;
+      padding: 0.36rem 0.7rem;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .toggle-btn.active {
+      background: var(--accent-soft);
+      border-color: rgba(20, 83, 90, 0.3);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .block[data-highlight="yellow"] { background: #fdf6dc; border-color: #e4cc73; }
+    .block[data-highlight="teal"] { background: #e8f3f2; border-color: #8ebcb9; }
+    .block[data-highlight="rose"] { background: #faecec; border-color: #dfb0b0; }
+    .block[data-highlight="blue"] { background: #ebf2fa; border-color: #a6c1e0; }
+    .block-note-card {
+      margin-top: 0.85rem;
+      padding: 0.65rem 0.9rem;
+      background: rgba(255, 255, 255, 0.72);
+      border-left: 3px solid var(--accent);
+      border-radius: 0 6px 6px 0;
+      font-size: 0.86rem;
+      color: var(--ink);
+    }
+    .block-note-label {
+      font-size: 0.7rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      color: var(--accent);
+      margin-bottom: 0.25rem;
+    }
+    .block-note-body p { margin: 0 0 0.25rem; }
+    .block-note-body p:last-child { margin-bottom: 0; }
+    .block-note-body ul { margin: 0.25rem 0; padding-left: 1.25rem; }
+    .block-note-body code {
+      font-family: var(--font-mono);
+      font-size: 0.82em;
+      background: var(--surface-soft);
+      padding: 0.05rem 0.28rem;
+      border-radius: 4px;
+    }
+    .note-gap { height: 0.35rem; }
+    body.hide-annotations .block[data-highlight] {
+      background: var(--surface);
+      border-color: var(--border);
+    }
+    body.hide-annotations .block-heading[data-highlight] {
+      background: transparent;
+      border-color: transparent;
+      border-bottom-color: var(--border);
+    }
+    body.hide-annotations .block-note-card { display: none; }
     @media (max-width: 920px) {
       .page-shell { grid-template-columns: 1fr; }
       .toc { position: static; max-height: none; }
@@ -772,6 +892,7 @@ export async function exportPaperToStandaloneHtml(
         <button type="button" class="active" data-set-figures="anchored">言及箇所付近</button>
         <button type="button" data-set-figures="original">元の出現順</button>
       </div>
+      ${hasAnnotations ? '<button type="button" class="toggle-btn active" data-toggle-annotations="true">メモ・ハイライト</button>' : ""}
     </div>
   </header>
 
@@ -823,6 +944,14 @@ export async function exportPaperToStandaloneHtml(
       bindGroup('data-set-layout', 'data-layout');
       bindGroup('data-set-lang', 'data-lang');
       bindGroup('data-set-figures', 'data-figures');
+
+      var notesBtn = document.querySelector('[data-toggle-annotations]');
+      if (notesBtn) {
+        notesBtn.addEventListener('click', function () {
+          var hidden = document.body.classList.toggle('hide-annotations');
+          notesBtn.classList.toggle('active', !hidden);
+        });
+      }
 
       var modal = document.getElementById('asset-modal');
       var modalTitle = document.getElementById('modal-title');

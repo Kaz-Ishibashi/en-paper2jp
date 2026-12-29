@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
-import type { PaperStatus } from "@en-paper2jp/schema";
+import type { JobType, PaperStatus } from "@en-paper2jp/schema";
 import { requireAuth, type AppBindings } from "../auth/middleware.js";
 import { translationJobs } from "../db/schema.js";
 
@@ -30,6 +30,8 @@ export const jobRoutes = new Hono<AppBindings>()
       job: {
         id: job.id,
         paperId: job.paperId,
+        jobType: job.jobType as JobType,
+        targetBlockId: job.targetBlockId,
         status: job.status as PaperStatus,
         progressCurrent: job.progressCurrent,
         progressTotal: job.progressTotal,
