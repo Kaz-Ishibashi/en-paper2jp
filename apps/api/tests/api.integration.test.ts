@@ -1,12 +1,22 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
+import { hashPassword, verifyPassword } from "../src/auth/password.js";
 import type { AppConfig } from "../src/config.js";
 import { createDatabase } from "../src/db/index.js";
 import { runMigrations } from "../src/db/migrate.js";
 import { LocalVolumeStorage } from "../src/storage/local.js";
+
+const scryptAsync = promisify(crypto.scrypt) as (
+  password: string,
+  salt: string,
+  keylen: number,
+  options: crypto.ScryptOptions,
+) => Promise<Buffer>;
 
 const dbUrl = process.env.DATABASE_URL;
 const runIntegration = Boolean(dbUrl);
@@ -459,5 +469,300 @@ describe.skipIf(!runIntegration)("API integration tests", () => {
       ownerEmail,
       colleagueEmail,
     ]);
+  });
+
+  it("hardens password verification, CSRF/Origin/415 guards, PATCH annotations, SHA-256 reuse, progressive read, concurrent retranslate, and lab privacy", async () => {
+    // 1. scrypt password verification hardening
+    const newHash = await hashPassword("correct-horse-battery-staple");
+    expect(newHash.startsWith("scrypt$32768$8$1$")).toBe(true);
+    expect(await verifyPassword("correct-horse-battery-staple", newHash)).toBe(true);
+    expect(await verifyPassword("wrong-password", newHash)).toBe(false);
+    // Reject 0-byte / malformed hex / bad params
+    expect(await verifyPassword("anything", `scrypt$${"a".repeat(32)}$zzzz`)).toBe(false);
+    expect(await verifyPassword("anything", `scrypt$${"a".repeat(32)}$abcd`)).toBe(false);
+    expect(await verifyPassword("anything", `scrypt$1024$8$1$${"a".repeat(32)}$${"b".repeat(128)}`)).toBe(false);
+    // Accept legacy 3-part format (N=16384, r=8, p=1)
+    const legacySalt = crypto.randomBytes(16).toString("hex");
+    const legacyDerived = await scryptAsync("legacy-pass-123", legacySalt, 64, {
+      N: 16384,
+      r: 8,
+      p: 1,
+      maxmem: 64 * 1024 * 1024,
+    });
+    expect(
+      await verifyPassword("legacy-pass-123", `scrypt$${legacySalt}$${legacyDerived.toString("hex")}`),
+    ).toBe(true);
+
+    // 2. CSRF / Origin / 415 guards
+    expect(
+      (
+        await app.request("/api/auth/login", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "https://evil.example",
+          },
+          body: JSON.stringify({ email: "x@example.local", password: "password123" }),
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await app.request("/api/auth/login", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Sec-Fetch-Site": "cross-site",
+          },
+          body: JSON.stringify({ email: "x@example.local", password: "password123" }),
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await app.request("/api/papers/00000000-0000-0000-0000-000000000001", {
+          method: "PATCH",
+          headers: { "Content-Type": "text/plain" },
+          body: "{}",
+        })
+      ).status,
+    ).toBe(415);
+
+    const stamp = Date.now();
+    const ownerEmail = `p25-owner-${stamp}@example.local`;
+    const colEmail = `p25-col-${stamp}@example.local`;
+
+    const ownerReg = await app.request("/api/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: ownerEmail,
+        displayName: "P25 Owner",
+        password: "strong-password-123",
+      }),
+    });
+    expect(ownerReg.status).toBe(201);
+    const ownerCookie = (ownerReg.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+
+    const colReg = await app.request("/api/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: colEmail,
+        displayName: "P25 Colleague",
+        password: "strong-password-123",
+      }),
+    });
+    expect(colReg.status).toBe(201);
+    const colCookie = (colReg.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+
+    // Owner creates a PRIVATE glossary
+    const privGlossRes = await app.request("/api/glossaries/presets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({ preset: "stem_ai" }),
+    });
+    expect(privGlossRes.status).toBe(201);
+    const { glossary: privGlossary } = (await privGlossRes.json()) as {
+      glossary: { id: string };
+    };
+
+    // Upload PDF #1 with unique bytes to avoid matching prior test fixtures
+    const uniquePdfBytes = `%PDF-1.4\n%p25-unique-${stamp}\n%%EOF\n`;
+    const form1 = new FormData();
+    form1.append("file", new File([uniquePdfBytes], "p25-base.pdf", { type: "application/pdf" }));
+    form1.append("title", "Phase 2.5 Base Paper");
+    form1.append("translationStyle", "plain");
+    form1.append("glossaryId", privGlossary.id);
+    const up1 = await app.request("/api/papers", {
+      method: "POST",
+      headers: { Cookie: ownerCookie },
+      body: form1,
+    });
+    expect(up1.status).toBe(201);
+    const { paper: p1, jobId: job1 } = (await up1.json()) as {
+      paper: { id: string };
+      jobId: string;
+    };
+
+    const irKey1 = `papers/${p1.id}/document.ir.json`;
+    const sampleIr = {
+      schema_version: "1.0",
+      paper_id: p1.id,
+      metadata: {
+        title_en: "Phase 2.5 Base Paper",
+        title_ja: "Phase 2.5 基底論文",
+        abstract_en: "Abstract.",
+        abstract_ja: "要旨である。",
+        page_count: 2,
+        parser_backend: "lightweight",
+        translator_backend: "mock",
+        translation_model: "mock-plamo-3",
+        translation_style: "plain",
+      },
+      sections: [],
+      blocks: [
+        {
+          id: "b_0001",
+          order: 0,
+          kind: "paragraph",
+          level: null,
+          section_id: null,
+          page: 1,
+          source_en: "First block.",
+          target_ja: "最初のブロックである。",
+          latex: null,
+          skip_translation: false,
+          mentions: [],
+        },
+      ],
+      assets: [],
+    };
+    await fs.mkdir(path.join(tmpDir, "papers", p1.id), { recursive: true });
+    await fs.writeFile(path.join(tmpDir, irKey1), JSON.stringify(sampleIr), "utf-8");
+
+    // 3. Progressive GET /document while status=translating & partial_ready=true
+    await pool.query(
+      "UPDATE papers SET status = 'translating', partial_ready = true, ir_storage_key = $1, page_count = 2 WHERE id = $2",
+      [irKey1, p1.id],
+    );
+    const progRes = await app.request(`/api/papers/${p1.id}/document`, {
+      headers: { Cookie: ownerCookie },
+    });
+    expect(progRes.status).toBe(200);
+    const progJson = (await progRes.json()) as { partial: boolean; status: string };
+    expect(progJson.partial).toBe(true);
+    expect(progJson.status).toBe("translating");
+
+    // Mark paper #1 ready, starred, and lab-shared (still referencing PRIVATE glossary)
+    await pool.query(
+      "UPDATE translation_jobs SET status = 'ready', completed_at = NOW() WHERE id = $1",
+      [job1],
+    );
+    await pool.query(
+      "UPDATE papers SET status = 'ready', partial_ready = true, is_favorite = true, visibility = 'lab' WHERE id = $1",
+      [p1.id],
+    );
+
+    // 4. Lab sharing privacy masking
+    const colLabRes = await app.request("/api/papers?scope=lab", {
+      headers: { Cookie: colCookie },
+    });
+    expect(colLabRes.status).toBe(200);
+    const colLabJson = (await colLabRes.json()) as {
+      papers: Array<{
+        id: string;
+        isFavorite: boolean;
+        latestJob: unknown;
+        glossaryId: string | null;
+        glossaryName: string | null;
+        errorMessage: string | null;
+      }>;
+    };
+    const seenByCol = colLabJson.papers.find((p) => p.id === p1.id);
+    expect(seenByCol).toBeDefined();
+    expect(seenByCol?.isFavorite).toBe(false);
+    expect(seenByCol?.latestJob).toBeNull();
+    expect(seenByCol?.glossaryId).toBeNull();
+    expect(seenByCol?.glossaryName).toBeNull();
+    expect(seenByCol?.errorMessage).toBeNull();
+
+    const colFavRes = await app.request("/api/papers?scope=lab&favorite=true", {
+      headers: { Cookie: colCookie },
+    });
+    expect(colFavRes.status).toBe(200);
+    const colFavJson = (await colFavRes.json()) as { papers: Array<{ id: string }> };
+    expect(colFavJson.papers.some((p) => p.id === p1.id)).toBe(false);
+
+    // 5. Non-destructive PATCH /annotations/:blockId
+    const patch1 = await app.request(`/api/papers/${p1.id}/annotations/b_0001`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({ color: "yellow" }),
+    });
+    expect(patch1.status).toBe(200);
+
+    const patch2 = await app.request(`/api/papers/${p1.id}/annotations/b_0001`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({ noteMd: "keep me" }),
+    });
+    expect(patch2.status).toBe(200);
+
+    const patch3 = await app.request(`/api/papers/${p1.id}/annotations/b_0001`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({ color: "teal" }),
+    });
+    expect(patch3.status).toBe(200);
+    const patch3Json = (await patch3.json()) as {
+      annotation: { color: string; noteMd: string };
+    };
+    expect(patch3Json.annotation.color).toBe("teal");
+    expect(patch3Json.annotation.noteMd).toBe("keep me");
+
+    // 6. SHA-256 reuse: exact match -> instantReady: true
+    const formExact = new FormData();
+    formExact.append("file", new File([uniquePdfBytes], "p25-dup.pdf", { type: "application/pdf" }));
+    formExact.append("title", "Exact Reuse Paper");
+    formExact.append("translationStyle", "plain");
+    formExact.append("glossaryId", privGlossary.id);
+    const upExact = await app.request("/api/papers", {
+      method: "POST",
+      headers: { Cookie: ownerCookie },
+      body: formExact,
+    });
+    expect(upExact.status).toBe(201);
+    const exactJson = (await upExact.json()) as {
+      instantReady: boolean;
+      reused: boolean;
+      paper: { status: string };
+    };
+    expect(exactJson.instantReady).toBe(true);
+    expect(exactJson.reused).toBe(true);
+    expect(exactJson.paper.status).toBe("ready");
+
+    // SHA-256 reuse: different style -> reused: true, instantReady: false, queued with IR populated
+    const formDiff = new FormData();
+    formDiff.append("file", new File([uniquePdfBytes], "p25-polite.pdf", { type: "application/pdf" }));
+    formDiff.append("title", "Polite Reuse Paper");
+    formDiff.append("translationStyle", "polite");
+    const upDiff = await app.request("/api/papers", {
+      method: "POST",
+      headers: { Cookie: ownerCookie },
+      body: formDiff,
+    });
+    expect(upDiff.status).toBe(201);
+    const diffJson = (await upDiff.json()) as {
+      instantReady: boolean;
+      reused: boolean;
+      paper: { id: string; status: string };
+    };
+    expect(diffJson.instantReady).toBe(false);
+    expect(diffJson.reused).toBe(true);
+    expect(diffJson.paper.status).toBe("queued");
+    const irCheck = await pool.query("SELECT ir_storage_key FROM papers WHERE id = $1", [
+      diffJson.paper.id,
+    ]);
+    expect(irCheck.rows[0]?.ir_storage_key).toBe(`papers/${diffJson.paper.id}/document.ir.json`);
+
+    // 7. Concurrent POST /retranslate -> one 202 and one 409
+    const [r1, r2] = await Promise.all([
+      app.request(`/api/papers/${p1.id}/retranslate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+        body: JSON.stringify({ translationStyle: "polite" }),
+      }),
+      app.request(`/api/papers/${p1.id}/retranslate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+        body: JSON.stringify({ translationStyle: "polite" }),
+      }),
+    ]);
+    const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([202, 409]);
+
+    // Cleanup users
+    await pool.query("DELETE FROM users WHERE email IN ($1, $2)", [ownerEmail, colEmail]);
   });
 });
