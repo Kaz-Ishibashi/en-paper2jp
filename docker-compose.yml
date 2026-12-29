@@ -1,0 +1,110 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-paper2jp}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-paper2jp}
+      POSTGRES_DB: ${POSTGRES_DB:-paper2jp}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-paper2jp} -d ${POSTGRES_DB:-paper2jp}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-paper2jp}:${POSTGRES_PASSWORD:-paper2jp}@db:5432/${POSTGRES_DB:-paper2jp}
+      API_PORT: 3001
+      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:8080}
+      SESSION_SECRET: ${SESSION_SECRET:-change-this-in-production}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      STORAGE_DIR: /data/storage
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
+    volumes:
+      - paper_storage:/data/storage
+    ports:
+      - "${API_PORT:-3001}:3001"
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "${WEB_PORT:-8080}:80"
+
+  worker:
+    build:
+      context: apps/worker
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-paper2jp}:${POSTGRES_PASSWORD:-paper2jp}@db:5432/${POSTGRES_DB:-paper2jp}
+      STORAGE_DIR: /data/storage
+      PARSER_BACKEND: ${PARSER_BACKEND:-docling}
+      DOCLING_DEVICE: ${DOCLING_DEVICE:-auto}
+      DOCLING_DO_OCR: ${DOCLING_DO_OCR:-false}
+      TRANSLATOR_BACKEND: ${TRANSLATOR_BACKEND:-vllm_plamo}
+      VLLM_BASE_URL: ${VLLM_BASE_URL:-http://vllm:8000}
+      PLAMO_MODEL: ${PLAMO_MODEL:-pfnet/plamo-3-translate-8b-FP8}
+      PLAMO_MAX_TOKENS: ${PLAMO_MAX_TOKENS:-2048}
+      LLAMACPP_BASE_URL: ${LLAMACPP_BASE_URL:-http://host.docker.internal:8080}
+      WORKER_POLL_INTERVAL_SEC: ${WORKER_POLL_INTERVAL_SEC:-2}
+      HISTORY_WINDOW_SIZE: ${HISTORY_WINDOW_SIZE:-4}
+      MAX_CHUNK_WORDS: ${MAX_CHUNK_WORDS:-160}
+      MAX_CHUNK_SENTENCES: ${MAX_CHUNK_SENTENCES:-4}
+    volumes:
+      - paper_storage:/data/storage
+      - docling_cache:/root/.cache
+
+  vllm:
+    profiles: ["gpu"]
+    image: vllm/vllm-openai:latest
+    restart: unless-stopped
+    ipc: host
+    command:
+      - "--model"
+      - "${PLAMO_MODEL:-pfnet/plamo-3-translate-8b-FP8}"
+      - "--served-model-name"
+      - "${PLAMO_MODEL:-pfnet/plamo-3-translate-8b-FP8}"
+      - "--trust-remote-code"
+      - "--max-model-len"
+      - "${PLAMO_MAX_MODEL_LEN:-16384}"
+      - "--max-num-seqs"
+      - "${PLAMO_MAX_NUM_SEQS:-4}"
+    environment:
+      HF_HOME: /root/.cache/huggingface
+    volumes:
+      - hf_cache:/root/.cache/huggingface
+    ports:
+      - "8000:8000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  pg_data:
+  paper_storage:
+  docling_cache:
+  hf_cache:
