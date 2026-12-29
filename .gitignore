@@ -1,0 +1,28 @@
+# Node / pnpm
+node_modules/
+dist/
+build/
+.pnpm-store/
+*.tsbuildinfo
+coverage/
+
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Env & secrets
+.env
+.env.local
+.env.*.local
+
+# Local runtime storage & temp
+data/
+storage/
+*.log
+.DS_Store
+tmp/
