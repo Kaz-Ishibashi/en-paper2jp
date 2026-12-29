@@ -77,11 +77,11 @@ NVIDIA GPU（VRAM 24GB以上推奨）と NVIDIA Container Toolkit が導入さ�
 
 ```bash
 cp .env.example .env
-# .env で SESSION_SECRET を十分長いランダム文字列に変更してください
+# 任意: vLLM の /v1 エンドポイントを保護する場合は .env に VLLM_API_KEY を設定してください
 # VRAM 24GB: PLAMO_MODEL=pfnet/plamo-3-translate-8b-FP8 (デフォルト)
 # VRAM 48GB+: PLAMO_MODEL=pfnet/plamo-3-translate-31b-W4A16
 
-docker compose --profile gpu up -d --build
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml --profile gpu up -d --build
 ```
 
 初回起動時は `vLLM` が Hugging Face から `PLaMo 3 Translate` の重みをダウンロードし（`hf_cache` ボリュームへ永続化）、`worker` が Docling モデルを初回取得します。
@@ -122,6 +122,7 @@ Research Square 形式の 25 ページ STEM+医療系プレプリント PDF で�
 - **翻訳ワークロード内訳（25ページ Docling IR）**: 英語 **44,820 文字**（約 11,200 tokens）、API 呼び出し **238 回**（並列 131 回 @ `TRANSLATION_CONCURRENCY=4` + 履歴付き本文段落 107 回）、完全一致キャッシュで重複セル **27 回** 削減、前付け・参考文献等 **95 ブロック** スキップ
 - **API レスポンス（25ページ Docling IR）**: `GET /api/papers/:id/document` **44 ms**（164 KB）、`GET /api/papers/:id/export.html` **110 ms**（1.65 MB、Base64 重複排除済み・外部 CDN ゼロ）
 - **研究室 GPU サーバー想定所要時間（参考試算）**: `PLaMo 3 Translate 8B-FP8`（RTX 3090/4090 24GB、`vLLM --max-num-seqs 4`）+ Docling GPU 実行時 → **25 ページ級で約 2.5〜4 分** / **一般的な 10 ページ論文で約 1〜1.5 分**
+- **Phase 2.5 高速化・体感待ち時間削減**: `docker-compose.gpu.yml` による Docling の GPU パススルー、`TableFormerMode.FAST`・`images_scale=1.5`、`ThreadPoolExecutor` によるセクション並列翻訳、タイトル・要旨・第1セクション先行フラッシュ（プログレッシブ閲覧）、および `file_sha256` 一致時の解析スキップ・同一条件での即時再利用に対応しています。
 
 ---
 
@@ -142,6 +143,13 @@ Research Square 形式の 25 ページ STEM+医療系プレプリント PDF で�
 - [x] 論文全体の再翻訳（IR再利用・`block_id` 維持）& 単一ブロック部分再翻訳（追加コンテキスト指定対応）
 - [x] 研究室メンバー間の論文・用語集共有トグル（`private` / `lab`、所有者のみ編集・削除・再翻訳可能）
 - [x] 25ページ実論文PDFによる処理時間ベンチマーク & 実データ回帰テスト
+
+### Phase 2.5: ハードニング・リロード永続化・高速プログレッシブ翻訳（実装済み）
+- [x] セキュリティ強化（CSRF/Origin 検証、非JSON `415`、`scrypt` 厳密検証・タイミング対策、Compose ループバック限定、外部 Google Fonts 廃止、HTML 出力 CSP）
+- [x] 同時実行・障害耐性（アクティブジョブ部分一意インデックス＋`FOR UPDATE`、Heartbeat / Lease 回収、非破壊 `PATCH` 注釈、Worker Fail-Fast）
+- [x] 高速化・先読み体験（Docling GPU override + `TableFormerMode.FAST`、セクション並列翻訳、第1セクション先行フラッシュ、`file_sha256` 即時再利用）
+- [x] リロード・状態永続化（History API URL ルーティング、`localStorage` 表示設定、`sessionStorage` スクロール復元、失敗カード再試行、経過時間・滞留警告・完了トースト）
+- [x] オフラインHTML品質改善（日本語のみ表示での数値セル保持、Base64 図表の重複排除、シングルパス安全な Markdown、数式の通貨/エスケープ `\$` 誤認回避）
 
 ### Phase 3: 今後の拡張（予定）
 - [ ] Google / GitHub OAuth ログイン対応

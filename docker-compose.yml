@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-paper2jp}
       POSTGRES_DB: ${POSTGRES_DB:-paper2jp}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -28,14 +28,13 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER:-paper2jp}:${POSTGRES_PASSWORD:-paper2jp}@db:5432/${POSTGRES_DB:-paper2jp}
       API_PORT: 3001
       WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:8080}
-      SESSION_SECRET: ${SESSION_SECRET:-change-this-in-production}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       STORAGE_DIR: /data/storage
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
     volumes:
       - paper_storage:/data/storage
     ports:
-      - "${API_PORT:-3001}:3001"
+      - "127.0.0.1:${API_PORT:-3001}:3001"
 
   web:
     build:
@@ -62,16 +61,26 @@ services:
       DOCLING_DEVICE: ${DOCLING_DEVICE:-auto}
       DOCLING_DO_OCR: ${DOCLING_DO_OCR:-false}
       DOCLING_FORMULA_ENRICHMENT: ${DOCLING_FORMULA_ENRICHMENT:-false}
+      DOCLING_IMAGES_SCALE: ${DOCLING_IMAGES_SCALE:-1.5}
+      DOCLING_TABLE_MODE: ${DOCLING_TABLE_MODE:-fast}
+      DOCLING_NUM_THREADS: ${DOCLING_NUM_THREADS:-0}
+      DOCLING_MAX_PAGES: ${DOCLING_MAX_PAGES:-120}
+      DOCLING_TIMEOUT_SEC: ${DOCLING_TIMEOUT_SEC:-300}
       TRANSLATOR_BACKEND: ${TRANSLATOR_BACKEND:-vllm_plamo}
       VLLM_BASE_URL: ${VLLM_BASE_URL:-http://vllm:8000}
+      VLLM_API_KEY: ${VLLM_API_KEY:-}
       PLAMO_MODEL: ${PLAMO_MODEL:-pfnet/plamo-3-translate-8b-FP8}
       PLAMO_MAX_TOKENS: ${PLAMO_MAX_TOKENS:-2048}
+      PLAMO_MAX_PROMPT_CHARS: ${PLAMO_MAX_PROMPT_CHARS:-24000}
       LLAMACPP_BASE_URL: ${LLAMACPP_BASE_URL:-http://host.docker.internal:8080}
       WORKER_POLL_INTERVAL_SEC: ${WORKER_POLL_INTERVAL_SEC:-2}
       TRANSLATION_CONCURRENCY: ${TRANSLATION_CONCURRENCY:-4}
       HISTORY_WINDOW_SIZE: ${HISTORY_WINDOW_SIZE:-4}
       MAX_CHUNK_WORDS: ${MAX_CHUNK_WORDS:-160}
       MAX_CHUNK_SENTENCES: ${MAX_CHUNK_SENTENCES:-4}
+      MAX_JOB_ATTEMPTS: ${MAX_JOB_ATTEMPTS:-3}
+      JOB_LEASE_TIMEOUT_MINUTES: ${JOB_LEASE_TIMEOUT_MINUTES:-10}
+      PROGRESS_THROTTLE_SEC: ${PROGRESS_THROTTLE_SEC:-1.5}
     volumes:
       - paper_storage:/data/storage
       - docling_cache:/root/.cache
@@ -93,10 +102,11 @@ services:
       - "${PLAMO_MAX_NUM_SEQS:-4}"
     environment:
       HF_HOME: /root/.cache/huggingface
+      VLLM_API_KEY: ${VLLM_API_KEY:-}
     volumes:
       - hf_cache:/root/.cache/huggingface
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     deploy:
       resources:
         reservations:

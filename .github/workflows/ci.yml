@@ -60,3 +60,4 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker compose config -q
       - run: docker compose -f docker-compose.yml -f docker-compose.dev.yml config -q
+      - run: docker compose -f docker-compose.yml -f docker-compose.gpu.yml --profile gpu config -q
