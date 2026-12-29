@@ -31,7 +31,7 @@ export function TableBlock({ asset, langMode }: TableBlockProps) {
                 const en = asset.table_headers_en[c] ?? "";
                 const ja = asset.table_headers_ja[c] ?? "";
                 return (
-                  <th key={c}>
+                  <th key={c} scope="col">
                     {langMode !== "ja" && (
                       <div>
                         <MathText text={en} />

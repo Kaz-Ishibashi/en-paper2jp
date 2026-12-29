@@ -3,15 +3,19 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { GlossaryDomain, Visibility } from "@en-paper2jp/schema";
 import { api, readApiError } from "../api/client";
 
+interface GlossaryViewProps {
+  selectedId: string | null;
+  onSelectGlossary: (id: string | null) => void;
+}
+
 const DOMAIN_LABEL: Record<GlossaryDomain, string> = {
   general: "一般",
   stem: "理工系",
   medical: "医療系",
 };
 
-export function GlossaryView() {
+export function GlossaryView({ selectedId, onSelectGlossary }: GlossaryViewProps) {
   const queryClient = useQueryClient();
-  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [newName, setNewName] = useState("");
   const [newDomain, setNewDomain] = useState<GlossaryDomain>("stem");
   const [sourceTerm, setSourceTerm] = useState("");
@@ -52,7 +56,7 @@ export function GlossaryView() {
     },
     onSuccess: (created) => {
       setNewName("");
-      setSelectedId(created.id);
+      onSelectGlossary(created.id);
       setError(null);
       void queryClient.invalidateQueries({ queryKey: ["glossaries"] });
     },
@@ -66,7 +70,7 @@ export function GlossaryView() {
       return (await res.json()).glossary;
     },
     onSuccess: (created) => {
-      setSelectedId(created.id);
+      onSelectGlossary(created.id);
       setError(null);
       void queryClient.invalidateQueries({ queryKey: ["glossaries"] });
     },
@@ -80,20 +84,20 @@ export function GlossaryView() {
         json: { visibility: input.visibility },
       });
       if (!res.ok) throw new Error(await readApiError(res, "公開範囲の更新に失敗しました"));
+      return input.id;
     },
-    onSuccess: () => {
+    onSuccess: (glossaryId) => {
       setError(null);
-      void queryClient.invalidateQueries({ queryKey: ["glossary", activeId] });
+      void queryClient.invalidateQueries({ queryKey: ["glossary", glossaryId] });
       void queryClient.invalidateQueries({ queryKey: ["glossaries"] });
     },
     onError: (err) => setError((err as Error).message),
   });
 
   const addEntryMutation = useMutation({
-    mutationFn: async () => {
-      if (!activeId) return;
+    mutationFn: async (glossaryId: string) => {
       const res = await api.api.glossaries[":id"].entries.$post({
-        param: { id: activeId },
+        param: { id: glossaryId },
         json: {
           sourceTerm: sourceTerm.trim(),
           targetTerm: targetTerm.trim(),
@@ -101,41 +105,47 @@ export function GlossaryView() {
         },
       });
       if (!res.ok) throw new Error(await readApiError(res, "用語の追加に失敗しました"));
+      return glossaryId;
     },
-    onSuccess: () => {
+    onSuccess: (glossaryId) => {
       setSourceTerm("");
       setTargetTerm("");
       setNote("");
       setError(null);
-      void queryClient.invalidateQueries({ queryKey: ["glossary", activeId] });
+      void queryClient.invalidateQueries({ queryKey: ["glossary", glossaryId] });
       void queryClient.invalidateQueries({ queryKey: ["glossaries"] });
     },
     onError: (err) => setError((err as Error).message),
   });
 
   const deleteEntryMutation = useMutation({
-    mutationFn: async (entryId: string) => {
-      if (!activeId) return;
+    mutationFn: async (input: { glossaryId: string; entryId: string }) => {
       const res = await api.api.glossaries[":id"].entries[":entryId"].$delete({
-        param: { id: activeId, entryId },
+        param: { id: input.glossaryId, entryId: input.entryId },
       });
       if (!res.ok) throw new Error(await readApiError(res, "削除に失敗しました"));
+      return input.glossaryId;
     },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["glossary", activeId] });
+    onSuccess: (glossaryId) => {
+      setError(null);
+      void queryClient.invalidateQueries({ queryKey: ["glossary", glossaryId] });
       void queryClient.invalidateQueries({ queryKey: ["glossaries"] });
     },
+    onError: (err) => setError((err as Error).message),
   });
 
   const deleteGlossaryMutation = useMutation({
     mutationFn: async (id: string) => {
       const res = await api.api.glossaries[":id"].$delete({ param: { id } });
       if (!res.ok) throw new Error(await readApiError(res, "用語集の削除に失敗しました"));
+      return id;
     },
     onSuccess: () => {
-      setSelectedId(null);
+      setError(null);
+      onSelectGlossary(null);
       void queryClient.invalidateQueries({ queryKey: ["glossaries"] });
     },
+    onError: (err) => setError((err as Error).message),
   });
 
   function handleCreateGlossary(ev: FormEvent) {
@@ -146,8 +156,8 @@ export function GlossaryView() {
 
   function handleAddEntry(ev: FormEvent) {
     ev.preventDefault();
-    if (!sourceTerm.trim() || !targetTerm.trim()) return;
-    addEntryMutation.mutate();
+    if (!activeId || !sourceTerm.trim() || !targetTerm.trim()) return;
+    addEntryMutation.mutate(activeId);
   }
 
   const glossaries = listQuery.data ?? [];
@@ -182,9 +192,9 @@ export function GlossaryView() {
         </div>
       </div>
 
-      {error && (
+      {(error || listQuery.isError) && (
         <div className="error-banner" style={{ marginBottom: "1rem" }}>
-          {error}
+          {error || (listQuery.error as Error).message}
         </div>
       )}
 
@@ -193,6 +203,7 @@ export function GlossaryView() {
           <form onSubmit={handleCreateGlossary} style={{ display: "grid", gap: "0.5rem" }}>
             <input
               className="input"
+              aria-label="新しい用語集名"
               placeholder="新しい用語集名"
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
@@ -200,6 +211,7 @@ export function GlossaryView() {
             <div style={{ display: "flex", gap: "0.45rem" }}>
               <select
                 className="select"
+                aria-label="分野"
                 value={newDomain}
                 onChange={(e) => setNewDomain(e.target.value as GlossaryDomain)}
               >
@@ -230,7 +242,8 @@ export function GlossaryView() {
                   key={g.id}
                   type="button"
                   className={`glossary-item ${g.id === activeId ? "active" : ""}`}
-                  onClick={() => setSelectedId(g.id)}
+                  aria-current={g.id === activeId ? "true" : undefined}
+                  onClick={() => onSelectGlossary(g.id)}
                 >
                   <strong>{g.name}</strong>
                   <span>
@@ -244,7 +257,15 @@ export function GlossaryView() {
         </aside>
 
         <section className="glossary-detail">
-          {!activeDetail ? (
+          {activeId && detailQuery.isLoading ? (
+            <div className="empty-state" style={{ border: 0, padding: "2.5rem 1rem" }}>
+              用語集の詳細を読み込み中...
+            </div>
+          ) : activeId && detailQuery.isError ? (
+            <div className="error-banner">
+              {(detailQuery.error as Error).message}
+            </div>
+          ) : !activeDetail ? (
             <div className="empty-state" style={{ border: 0, padding: "2.5rem 1rem" }}>
               <h3>用語集を選択してください</h3>
               <p>左の一覧から選択するか、新規用語集を作成できます。</p>
@@ -300,6 +321,7 @@ export function GlossaryView() {
                 <form className="entry-form" onSubmit={handleAddEntry}>
                   <input
                     className="input"
+                    aria-label="英語の原語"
                     placeholder="英語の原語（例: ablation study）"
                     value={sourceTerm}
                     onChange={(e) => setSourceTerm(e.target.value)}
@@ -307,6 +329,7 @@ export function GlossaryView() {
                   />
                   <input
                     className="input"
+                    aria-label="日本語の訳語"
                     placeholder="日本語の訳語（例: アブレーション実験）"
                     value={targetTerm}
                     onChange={(e) => setTargetTerm(e.target.value)}
@@ -314,6 +337,7 @@ export function GlossaryView() {
                   />
                   <input
                     className="input"
+                    aria-label="メモ"
                     placeholder="メモ（任意）"
                     value={note}
                     onChange={(e) => setNote(e.target.value)}
@@ -340,10 +364,10 @@ export function GlossaryView() {
                 <table className="entry-table" style={{ marginTop: activeDetail.isOwner ? 0 : "1rem" }}>
                   <thead>
                     <tr>
-                      <th>原語（EN）</th>
-                      <th>指定訳語（JA）</th>
-                      <th>メモ</th>
-                      {activeDetail.isOwner && <th style={{ width: "80px" }}></th>}
+                      <th scope="col">原語（EN）</th>
+                      <th scope="col">指定訳語（JA）</th>
+                      <th scope="col">メモ</th>
+                      {activeDetail.isOwner && <th scope="col" style={{ width: "80px" }}></th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -357,7 +381,12 @@ export function GlossaryView() {
                             <button
                               type="button"
                               className="btn btn-ghost btn-sm"
-                              onClick={() => deleteEntryMutation.mutate(entry.id)}
+                              onClick={() =>
+                                deleteEntryMutation.mutate({
+                                  glossaryId: activeDetail.id,
+                                  entryId: entry.id,
+                                })
+                              }
                             >
                               削除
                             </button>

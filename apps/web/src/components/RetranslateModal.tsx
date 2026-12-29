@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import type { GlossarySummary, TranslationStyle } from "@en-paper2jp/schema";
 
 interface RetranslateModalProps {
@@ -13,6 +13,7 @@ interface RetranslateModalProps {
   onSubmit: (input: {
     translationStyle: TranslationStyle;
     glossaryId: string | null;
+    forceReparse?: boolean;
   }) => void;
 }
 
@@ -27,8 +28,27 @@ export function RetranslateModal({
   onClose,
   onSubmit,
 }: RetranslateModalProps) {
+  const validInitialGlossary =
+    initialGlossaryId && glossaries.some((g) => g.id === initialGlossaryId)
+      ? initialGlossaryId
+      : "";
   const [style, setStyle] = useState<TranslationStyle>(initialStyle);
-  const [glossaryId, setGlossaryId] = useState<string>(initialGlossaryId ?? "");
+  const [glossaryId, setGlossaryId] = useState<string>(validInitialGlossary);
+  const [forceReparse, setForceReparse] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && !submitting) onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [open, submitting, onClose]);
 
   if (!open) return null;
 
@@ -36,7 +56,8 @@ export function RetranslateModal({
     ev.preventDefault();
     onSubmit({
       translationStyle: style,
-      glossaryId: glossaryId || null,
+      glossaryId: glossaryId && glossaries.some((g) => g.id === glossaryId) ? glossaryId : null,
+      forceReparse,
     });
   }
 
@@ -97,6 +118,15 @@ export function RetranslateModal({
                 </option>
               ))}
             </select>
+          </label>
+
+          <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", fontSize: "0.84rem", color: "var(--ink-secondary)", cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={forceReparse}
+              onChange={(e) => setForceReparse(e.target.checked)}
+            />
+            PDF構造解析からやり直す（パーサー更新時のみ推奨）
           </label>
 
           <div

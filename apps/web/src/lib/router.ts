@@ -1,0 +1,70 @@
+export type ScopeFilter = "mine" | "lab" | "all";
+
+export type AppRoute =
+  | {
+      kind: "library";
+      scope: ScopeFilter;
+      q: string;
+      tag: string;
+      fav: boolean;
+    }
+  | {
+      kind: "glossaries";
+      glossaryId: string | null;
+    }
+  | {
+      kind: "paper";
+      paperId: string;
+    };
+
+export function parseRoute(pathname: string, search: string): AppRoute {
+  const params = new URLSearchParams(search);
+  const paperMatch = /^\/papers\/([^/]+)\/?$/.exec(pathname);
+  if (paperMatch && paperMatch[1]) {
+    return { kind: "paper", paperId: decodeURIComponent(paperMatch[1]) };
+  }
+  if (pathname === "/glossaries" || pathname === "/glossaries/") {
+    return { kind: "glossaries", glossaryId: params.get("id") || null };
+  }
+  const rawScope = params.get("scope");
+  const scope: ScopeFilter =
+    rawScope === "lab" || rawScope === "all" ? rawScope : "mine";
+  return {
+    kind: "library",
+    scope,
+    q: params.get("q") ?? "",
+    tag: params.get("tag") ?? "",
+    fav: params.get("fav") === "true",
+  };
+}
+
+export function buildRouteUrl(route: AppRoute): string {
+  if (route.kind === "paper") {
+    return `/papers/${encodeURIComponent(route.paperId)}`;
+  }
+  if (route.kind === "glossaries") {
+    const p = new URLSearchParams();
+    if (route.glossaryId) p.set("id", route.glossaryId);
+    const qs = p.toString();
+    return qs ? `/glossaries?${qs}` : "/glossaries";
+  }
+  const p = new URLSearchParams();
+  if (route.scope !== "mine") p.set("scope", route.scope);
+  if (route.q.trim()) p.set("q", route.q.trim());
+  if (route.tag) p.set("tag", route.tag);
+  if (route.fav) p.set("fav", "true");
+  const qs = p.toString();
+  return qs ? `/?${qs}` : "/";
+}
+
+export function navigateTo(route: AppRoute, options?: { replace?: boolean }): void {
+  const url = buildRouteUrl(route);
+  const current = window.location.pathname + window.location.search;
+  if (url === current) return;
+  if (options?.replace) {
+    window.history.replaceState(null, "", url);
+  } else {
+    window.history.pushState(null, "", url);
+  }
+  window.dispatchEvent(new PopStateEvent("popstate"));
+}

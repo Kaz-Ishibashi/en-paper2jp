@@ -1,11 +1,17 @@
-import { useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { PaperSummary, Visibility } from "@en-paper2jp/schema";
-import { api, readApiError } from "../api/client";
+import { api, downloadExportHtml, readApiError } from "../api/client";
+import type { AppRoute, ScopeFilter } from "../lib/router";
 import { UploadModal } from "./UploadModal";
 
+type LibraryRoute = Extract<AppRoute, { kind: "library" }>;
+
 interface LibraryViewProps {
+  route: LibraryRoute;
+  onUpdateRoute: (next: LibraryRoute, replace?: boolean) => void;
   onOpenPaper: (paperId: string) => void;
+  onNotify: (message: string, paperId?: string) => void;
 }
 
 const STATUS_LABEL: Record<PaperSummary["status"], string> = {
@@ -16,25 +22,50 @@ const STATUS_LABEL: Record<PaperSummary["status"], string> = {
   failed: "失敗",
 };
 
-type ScopeTab = "mine" | "lab" | "all";
+function formatElapsed(startedAtIso: string | null, nowMs: number): string {
+  if (!startedAtIso) return "";
+  const elapsedSec = Math.max(0, Math.floor((nowMs - Date.parse(startedAtIso)) / 1000));
+  const min = Math.floor(elapsedSec / 60);
+  const sec = elapsedSec % 60;
+  return min > 0 ? `${min}分${String(sec).padStart(2, "0")}秒` : `${sec}秒`;
+}
 
-export function LibraryView({ onOpenPaper }: LibraryViewProps) {
+export function LibraryView({
+  route,
+  onUpdateRoute,
+  onOpenPaper,
+  onNotify,
+}: LibraryViewProps) {
   const queryClient = useQueryClient();
-  const [scope, setScope] = useState<ScopeTab>("mine");
-  const [search, setSearch] = useState("");
-  const [selectedTag, setSelectedTag] = useState("");
-  const [favoriteOnly, setFavoriteOnly] = useState(false);
+  const [searchInput, setSearchInput] = useState(route.q);
   const [uploadOpen, setUploadOpen] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [knownTags, setKnownTags] = useState<string[]>([]);
+
+  useEffect(() => {
+    setSearchInput(route.q);
+  }, [route.q]);
+
+  // Debounce search text into URL query param to prevent per-keystroke flicker.
+  useEffect(() => {
+    if (searchInput === route.q) return;
+    const timer = window.setTimeout(() => {
+      onUpdateRoute({ ...route, q: searchInput }, true);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchInput, route, onUpdateRoute]);
 
   const papersQuery = useQuery({
-    queryKey: ["papers", scope, search, selectedTag, favoriteOnly],
+    queryKey: ["papers", route.scope, route.q, route.tag, route.fav],
+    placeholderData: keepPreviousData,
     queryFn: async () => {
       const res = await api.api.papers.$get({
         query: {
-          scope,
-          q: search.trim() || undefined,
-          tag: selectedTag || undefined,
-          favorite: favoriteOnly ? "true" : undefined,
+          scope: route.scope,
+          q: route.q.trim() || undefined,
+          tag: route.tag || undefined,
+          favorite: route.scope !== "lab" && route.fav ? "true" : undefined,
         },
       });
       if (!res.ok) throw new Error(await readApiError(res, "論文一覧の取得に失敗しました"));
@@ -58,17 +89,50 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
     },
   });
 
+  const papers = papersQuery.data ?? [];
+  const hasActiveJobs = papers.some(
+    (p) => p.status === "queued" || p.status === "parsing" || p.status === "translating",
+  );
+
+  // Tick elapsed timer every second only while jobs are active.
+  useEffect(() => {
+    if (!hasActiveJobs) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveJobs]);
+
+  // Accumulate seen tags so active tag filter never disappears when a search hits 0 results.
+  useEffect(() => {
+    if (papers.length === 0) return;
+    setKnownTags((prev) => {
+      const nextSet = new Set(prev);
+      for (const p of papers) {
+        for (const t of p.tags) nextSet.add(t);
+      }
+      if (nextSet.size === prev.length) return prev;
+      return Array.from(nextSet).sort();
+    });
+  }, [papers]);
+
+  const allTags = useMemo(() => {
+    const set = new Set(knownTags);
+    if (route.tag) set.add(route.tag);
+    return Array.from(set).sort();
+  }, [knownTags, route.tag]);
+
   const toggleFavoriteMutation = useMutation({
     mutationFn: async (paper: PaperSummary) => {
       const res = await api.api.papers[":id"].$patch({
         param: { id: paper.id },
         json: { isFavorite: !paper.isFavorite },
       });
-      if (!res.ok) throw new Error(await readApiError(res, "更新に失敗しました"));
+      if (!res.ok) throw new Error(await readApiError(res, "お気に入りの更新に失敗しました"));
     },
     onSuccess: () => {
+      setActionError(null);
       void queryClient.invalidateQueries({ queryKey: ["papers"] });
     },
+    onError: (err) => setActionError((err as Error).message),
   });
 
   const toggleVisibilityMutation = useMutation({
@@ -80,9 +144,28 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
       if (!res.ok) throw new Error(await readApiError(res, "公開範囲の更新に失敗しました"));
     },
     onSuccess: () => {
+      setActionError(null);
       void queryClient.invalidateQueries({ queryKey: ["papers"] });
       void queryClient.invalidateQueries({ queryKey: ["paper-meta"] });
     },
+    onError: (err) => setActionError((err as Error).message),
+  });
+
+  const retryMutation = useMutation({
+    mutationFn: async (paperId: string) => {
+      const res = await api.api.papers[":id"].retranslate.$post({
+        param: { id: paperId },
+        json: {},
+      });
+      if (!res.ok) throw new Error(await readApiError(res, "再試行の開始に失敗しました"));
+    },
+    onSuccess: () => {
+      setActionError(null);
+      onNotify("再翻訳キューに追加しました");
+      void queryClient.invalidateQueries({ queryKey: ["papers"] });
+      void queryClient.invalidateQueries({ queryKey: ["papers-monitor"] });
+    },
+    onError: (err) => setActionError((err as Error).message),
   });
 
   const deleteMutation = useMutation({
@@ -93,18 +176,22 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
       if (!res.ok) throw new Error(await readApiError(res, "削除に失敗しました"));
     },
     onSuccess: () => {
+      setActionError(null);
       void queryClient.invalidateQueries({ queryKey: ["papers"] });
+      void queryClient.invalidateQueries({ queryKey: ["papers-monitor"] });
     },
+    onError: (err) => setActionError((err as Error).message),
   });
 
-  const papers = papersQuery.data ?? [];
-  const allTags = useMemo(() => {
-    const set = new Set<string>();
-    for (const p of papers) {
-      for (const t of p.tags) set.add(t);
-    }
-    return Array.from(set).sort();
-  }, [papers]);
+  const hasFilters = Boolean(route.q.trim() || route.tag || (route.scope !== "lab" && route.fav));
+
+  function setScope(nextScope: ScopeFilter) {
+    onUpdateRoute({
+      ...route,
+      scope: nextScope,
+      fav: nextScope === "lab" ? false : route.fav,
+    });
+  }
 
   return (
     <main className="workspace-container">
@@ -112,7 +199,7 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
         <div>
           <h1>論文ライブラリ</h1>
           <p className="page-subtitle">
-            アップロードした英語論文はオンプレワーカーが順次解析・対訳化します。
+            アップロードした英語論文はオンプレワーカーが順次解析・対訳化します（先頭セクションから閲覧可能）。
           </p>
         </div>
         <button
@@ -128,8 +215,8 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
         <button
           type="button"
           role="tab"
-          aria-selected={scope === "mine"}
-          className={scope === "mine" ? "active" : ""}
+          aria-selected={route.scope === "mine"}
+          className={route.scope === "mine" ? "active" : ""}
           onClick={() => setScope("mine")}
         >
           自分の論文
@@ -137,8 +224,8 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
         <button
           type="button"
           role="tab"
-          aria-selected={scope === "lab"}
-          className={scope === "lab" ? "active" : ""}
+          aria-selected={route.scope === "lab"}
+          className={route.scope === "lab" ? "active" : ""}
           onClick={() => setScope("lab")}
         >
           研究室共有
@@ -146,8 +233,8 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
         <button
           type="button"
           role="tab"
-          aria-selected={scope === "all"}
-          className={scope === "all" ? "active" : ""}
+          aria-selected={route.scope === "all"}
+          className={route.scope === "all" ? "active" : ""}
           onClick={() => setScope("all")}
         >
           すべて
@@ -159,26 +246,31 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
           <input
             className="input"
             type="search"
+            aria-label="論文を検索"
             placeholder="タイトル・ファイル名・タグで検索..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
           />
         </div>
-        <button
-          type="button"
-          className={`btn btn-sm ${favoriteOnly ? "btn-primary" : ""}`}
-          onClick={() => setFavoriteOnly((v) => !v)}
-        >
-          {favoriteOnly ? "★ お気に入りのみ" : "☆ お気に入りで絞る"}
-        </button>
+        {route.scope !== "lab" && (
+          <button
+            type="button"
+            className={`btn btn-sm ${route.fav ? "btn-primary" : ""}`}
+            aria-pressed={route.fav}
+            onClick={() => onUpdateRoute({ ...route, fav: !route.fav })}
+          >
+            {route.fav ? "★ お気に入りのみ" : "☆ お気に入りで絞る"}
+          </button>
+        )}
       </div>
 
       {allTags.length > 0 && (
         <div className="tag-row">
           <button
             type="button"
-            className={`tag-pill ${selectedTag === "" ? "active" : ""}`}
-            onClick={() => setSelectedTag("")}
+            className={`tag-pill ${route.tag === "" ? "active" : ""}`}
+            aria-pressed={route.tag === ""}
+            onClick={() => onUpdateRoute({ ...route, tag: "" })}
           >
             すべて
           </button>
@@ -186,8 +278,9 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
             <button
               key={tag}
               type="button"
-              className={`tag-pill ${selectedTag === tag ? "active" : ""}`}
-              onClick={() => setSelectedTag(selectedTag === tag ? "" : tag)}
+              className={`tag-pill ${route.tag === tag ? "active" : ""}`}
+              aria-pressed={route.tag === tag}
+              onClick={() => onUpdateRoute({ ...route, tag: route.tag === tag ? "" : tag })}
             >
               #{tag}
             </button>
@@ -195,9 +288,9 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
         </div>
       )}
 
-      {papersQuery.isError && (
+      {(papersQuery.isError || actionError) && (
         <div className="error-banner" style={{ marginBottom: "1rem" }}>
-          {(papersQuery.error as Error).message}
+          {actionError || (papersQuery.error as Error).message}
         </div>
       )}
 
@@ -206,21 +299,40 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
       ) : papers.length === 0 ? (
         <div className="empty-state">
           <h3>
-            {scope === "lab" ? "研究室共有の論文はまだありません" : "論文がまだありません"}
+            {hasFilters
+              ? "条件に一致する論文がありません"
+              : route.scope === "lab"
+                ? "研究室共有の論文はまだありません"
+                : "論文がまだありません"}
           </h3>
           <p>
-            {scope === "lab"
-              ? "他のメンバーが論文を「研究室共有」に設定するとここに表示されます。"
-              : "英語の論文PDFをアップロードして、言及箇所に図表を自動配置した日英対訳ビューを試してみましょう。"}
+            {hasFilters
+              ? "検索条件やタグフィルタを解除してもう一度お試しください。"
+              : route.scope === "lab"
+                ? "他のメンバーが論文を「研究室共有」に設定するとここに表示されます。"
+                : "英語の論文PDFをアップロードして、言及箇所に図表を自動配置した日英対訳ビューを試してみましょう。"}
           </p>
-          {scope !== "lab" && (
+          {hasFilters ? (
             <button
               type="button"
-              className="btn btn-primary"
-              onClick={() => setUploadOpen(true)}
+              className="btn"
+              onClick={() => {
+                setSearchInput("");
+                onUpdateRoute({ ...route, q: "", tag: "", fav: false });
+              }}
             >
-              最初のPDFをアップロード
+              フィルタを解除
             </button>
+          ) : (
+            route.scope !== "lab" && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setUploadOpen(true)}
+              >
+                最初のPDFをアップロード
+              </button>
+            )
           )}
         </div>
       ) : (
@@ -231,12 +343,18 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
               paper.status === "queued" ||
               paper.status === "parsing" ||
               paper.status === "translating";
+            const isParsing = paper.status === "parsing";
+            const isIndeterminate =
+              paper.status === "queued" || (isParsing && (!job || job.progressTotal <= 1));
             const pct =
               job && job.progressTotal > 0
                 ? Math.min(100, Math.round((job.progressCurrent / job.progressTotal) * 100))
-                : paper.status === "parsing"
-                  ? 12
-                  : 4;
+                : 0;
+            const elapsed = formatElapsed(job?.startedAt ?? job?.createdAt ?? null, nowMs);
+            const stalled =
+              isActive &&
+              job?.startedAt &&
+              nowMs - Date.parse(job.startedAt) > 5 * 60 * 1000;
 
             return (
               <article key={paper.id} className="paper-card">
@@ -265,6 +383,7 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
                       type="button"
                       className={`fav-btn ${paper.isFavorite ? "active" : ""}`}
                       aria-label={paper.isFavorite ? "お気に入り解除" : "お気に入り登録"}
+                      aria-pressed={paper.isFavorite}
                       onClick={() => toggleFavoriteMutation.mutate(paper)}
                     >
                       {paper.isFavorite ? "★" : "☆"}
@@ -285,21 +404,37 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
                 {isActive && job && (
                   <div className="progress-wrap">
                     <div className="progress-track">
-                      <div className="progress-fill" style={{ width: `${pct}%` }} />
+                      <div
+                        className={`progress-fill ${isIndeterminate ? "indeterminate" : ""}`}
+                        style={{ width: isIndeterminate ? undefined : `${pct}%` }}
+                      />
                     </div>
                     <div className="progress-caption">
-                      <span>{job.stageMessage}</span>
                       <span>
-                        {job.progressTotal > 0
-                          ? `${job.progressCurrent} / ${job.progressTotal} (${pct}%)`
-                          : "準備中"}
+                        {job.stageMessage}
+                        {elapsed ? ` · 経過 ${elapsed}` : ""}
+                      </span>
+                      <span>
+                        {isIndeterminate
+                          ? isParsing
+                            ? "構造解析中..."
+                            : "待機中"
+                          : `${job.progressCurrent} / ${job.progressTotal} (${pct}%)`}
                       </span>
                     </div>
                   </div>
                 )}
 
-                {paper.status === "failed" && paper.errorMessage && (
-                  <div className="error-banner">{paper.errorMessage}</div>
+                {stalled && (
+                  <div className="stall-warning">
+                    処理に通常より時間がかかっています（ワーカーまたは vLLM サーバーの稼働状況を確認してください）。
+                  </div>
+                )}
+
+                {paper.status === "failed" && (
+                  <div className="error-banner">
+                    {paper.errorMessage || "処理中にエラーが発生しました。再試行してください。"}
+                  </div>
                 )}
 
                 <div className="paper-card-actions">
@@ -312,30 +447,60 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
                       >
                         リーダーで開く
                       </button>
-                      <a
-                        className="btn btn-sm"
-                        href={`/api/papers/${paper.id}/export.html`}
-                        download
-                      >
-                        オフラインHTML出力
-                      </a>
-                    </>
-                  )}
-                  {paper.isOwner && (
-                    <>
                       <button
                         type="button"
                         className="btn btn-sm"
-                        disabled={toggleVisibilityMutation.isPending}
-                        onClick={() =>
-                          toggleVisibilityMutation.mutate({
-                            paperId: paper.id,
-                            visibility: paper.visibility === "lab" ? "private" : "lab",
-                          })
-                        }
+                        onClick={() => {
+                          void downloadExportHtml(paper.id, {
+                            includeNotes: true,
+                            fallbackTitle: paper.title,
+                          }).catch((err: unknown) => {
+                            setActionError(
+                              err instanceof Error ? err.message : "HTML出力に失敗しました",
+                            );
+                          });
+                        }}
                       >
-                        {paper.visibility === "lab" ? "非公開にする" : "研究室に共有"}
+                        オフラインHTML出力
                       </button>
+                    </>
+                  )}
+                  {paper.status === "translating" && paper.partialReady && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => onOpenPaper(paper.id)}
+                    >
+                      先読みで開く
+                    </button>
+                  )}
+                  {paper.isOwner && paper.status === "failed" && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={retryMutation.isPending}
+                      onClick={() => retryMutation.mutate(paper.id)}
+                    >
+                      再試行
+                    </button>
+                  )}
+                  {paper.isOwner && (
+                    <>
+                      {paper.status === "ready" && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={toggleVisibilityMutation.isPending}
+                          onClick={() =>
+                            toggleVisibilityMutation.mutate({
+                              paperId: paper.id,
+                              visibility: paper.visibility === "lab" ? "private" : "lab",
+                            })
+                          }
+                        >
+                          {paper.visibility === "lab" ? "非公開にする" : "研究室に共有"}
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn btn-danger btn-sm"
@@ -357,14 +522,26 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
         </div>
       )}
 
-      <UploadModal
-        open={uploadOpen}
-        glossaries={glossariesQuery.data ?? []}
-        onClose={() => setUploadOpen(false)}
-        onUploaded={() => {
-          void queryClient.invalidateQueries({ queryKey: ["papers"] });
-        }}
-      />
+      {uploadOpen && (
+        <UploadModal
+          open={uploadOpen}
+          glossaries={glossariesQuery.data ?? []}
+          onClose={() => setUploadOpen(false)}
+          onUploaded={(info) => {
+            setSearchInput("");
+            onUpdateRoute({ kind: "library", scope: "mine", q: "", tag: "", fav: false });
+            void queryClient.invalidateQueries({ queryKey: ["papers"] });
+            void queryClient.invalidateQueries({ queryKey: ["papers-monitor"] });
+            if (info.instantReady) {
+              onNotify("同一PDFの既存訳を再利用しました（待ち時間0秒）", info.paperId);
+            } else if (info.reused) {
+              onNotify("同一PDFの解析結果を再利用して翻訳キューへ追加しました");
+            } else {
+              onNotify("翻訳キューに追加しました。先頭セクション完了後に先読みできます");
+            }
+          }}
+        />
+      )}
     </main>
   );
 }

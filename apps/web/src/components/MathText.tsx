@@ -17,6 +17,8 @@ export function FormulaBlock({ latex }: { latex: string }) {
         throwOnError: false,
         strict: "ignore",
         trust: false,
+        maxSize: 10,
+        maxExpand: 1000,
       });
     } catch {
       return "";
@@ -37,6 +39,8 @@ function InlineMath({ latex, display }: { latex: string; display: boolean }) {
         throwOnError: false,
         strict: "ignore",
         trust: false,
+        maxSize: 10,
+        maxExpand: 1000,
       });
     } catch {
       return "";
