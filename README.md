@@ -108,6 +108,23 @@ uv run pytest -v
 
 ---
 
+## パフォーマンスベンチマーク（25ページ実論文PDF）
+
+Research Square 形式の 25 ページ STEM+医療系プレプリント PDF で実行時間を実測しました（測定環境: 4-core CPU VM / 15GB RAM / GPU なし）。
+
+| 構成 | Parse | Post | Translate | 合計 | 1ページあたり |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `LightweightPdfParser` + `mock` | 3.21s | 0.04s | 0.01s | **3.25s** | 0.13s/p |
+| IBM Docling (CPU, `formula_enrichment=false`, 初回/cold) | 78.20s | 0.04s | — | **78.26s** | 3.13s/p |
+| IBM Docling (CPU, `formula_enrichment=false`, キャッシュ済/warm) | 68.01s | 0.04s | — | **68.06s** | 2.72s/p |
+| IBM Docling (CPU, `formula_enrichment=true`) | >180s (4p) | — | — | **タイムアウト** | CPU 非推奨（GPU 専用） |
+
+- **翻訳ワークロード内訳（25ページ Docling IR）**: 英語 **44,820 文字**（約 11,200 tokens）、API 呼び出し **238 回**（並列 131 回 @ `TRANSLATION_CONCURRENCY=4` + 履歴付き本文段落 107 回）、完全一致キャッシュで重複セル **27 回** 削減、前付け・参考文献等 **95 ブロック** スキップ
+- **API レスポンス（25ページ Docling IR）**: `GET /api/papers/:id/document` **44 ms**（164 KB）、`GET /api/papers/:id/export.html` **110 ms**（1.65 MB、Base64 重複排除済み・外部 CDN ゼロ）
+- **研究室 GPU サーバー想定所要時間（参考試算）**: `PLaMo 3 Translate 8B-FP8`（RTX 3090/4090 24GB、`vLLM --max-num-seqs 4`）+ Docling GPU 実行時 → **25 ページ級で約 2.5〜4 分** / **一般的な 10 ページ論文で約 1〜1.5 分**
+
+---
+
 ## ロードマップ
 
 ### Phase 1: MVP（実装済み）
@@ -120,9 +137,13 @@ uv run pytest -v
 - [x] 単一自己完結型オフラインHTML出力（Base64画像＋MathML・外部CDNゼロ）
 - [x] Docker Compose（`dev` / `gpu` プロファイル）& GitHub Actions CI & ADR整備
 
-### Phase 2: 拡張・ポートフォリオ仕上げ（予定）
-- [ ] ブロック単位のカラーハイライト & Markdown研究メモ（エクスポートHTML反映含む）
-- [ ] 論文全体の再翻訳 & 単一ブロック部分再翻訳
-- [ ] 研究室メンバー間の論文・用語集共有トグル（`private` / `lab`）
-- [ ] サンプル論文による出力HTMLデモ・処理時間/翻訳品質ベンチマーク
+### Phase 2: 研究ワークフロー拡張（実装済み）
+- [x] ブロック単位のカラーハイライト & Markdown研究メモ（`block_id` 固定、オフラインHTML出力＆ON/OFF切替対応）
+- [x] 論文全体の再翻訳（IR再利用・`block_id` 維持）& 単一ブロック部分再翻訳（追加コンテキスト指定対応）
+- [x] 研究室メンバー間の論文・用語集共有トグル（`private` / `lab`、所有者のみ編集・削除・再翻訳可能）
+- [x] 25ページ実論文PDFによる処理時間ベンチマーク & 実データ回帰テスト
+
+### Phase 3: 今後の拡張（予定）
 - [ ] Google / GitHub OAuth ログイン対応
+- [ ] GPU 実機（`vLLM` + `PLaMo 3 Translate`）での翻訳品質・スループット実測ベンチマーク
+- [ ] サンプル論文による公開デモ HTML の同梱
