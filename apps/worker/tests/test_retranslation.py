@@ -132,7 +132,7 @@ def test_retranslate_single_block_preserves_other_blocks_and_uses_history_contex
         doc_ir=ir,
         target_block_id="b_p2",
         translator=tr,
-        translation_style="polite",
+        translation_style="plain",
         glossary=terms,
         custom_context="専門用語を厳密に統一すること",
         history_window_size=2,
@@ -140,7 +140,7 @@ def test_retranslate_single_block_preserves_other_blocks_and_uses_history_contex
 
     assert len(tr.calls) == 1
     call = tr.calls[0]
-    assert call["style"] == "polite"
+    assert call["style"] == "plain"
     assert call["history"] == [("First paragraph.", "第一段落である。")]
     assert "専門用語を厳密に統一すること" in (call["context"] or "")
     assert "Introduction" in (call["context"] or "")
@@ -148,9 +148,22 @@ def test_retranslate_single_block_preserves_other_blocks_and_uses_history_contex
 
     assert [b.id for b in updated.blocks] == [b.id for b in ir.blocks]
     assert updated.blocks[1].target_ja == "第一段落である。"
-    assert updated.blocks[2].target_ja == "NEW[Second paragraph with Fig. 1.]です。"
+    assert updated.blocks[2].target_ja == "NEW[Second paragraph with Fig. 1.]である。"
     assert updated.blocks[2].mentions == ir.blocks[2].mentions
     assert updated.metadata.title_ja == "OLD_TITLE"
+
+    # Style override (polite on plain IR) must omit old-style history to avoid mixed demos.
+    override_tr = RecordingTranslator()
+    override_updated = retranslate_single_block(
+        doc_ir=ir,
+        target_block_id="b_p2",
+        translator=override_tr,
+        translation_style="polite",
+        glossary=terms,
+        history_window_size=2,
+    )
+    assert override_tr.calls[0]["history"] is None
+    assert override_updated.blocks[2].target_ja == "NEW[Second paragraph with Fig. 1.]です。"
 
 
 def test_retranslate_single_block_heading_updates_section_title() -> None:

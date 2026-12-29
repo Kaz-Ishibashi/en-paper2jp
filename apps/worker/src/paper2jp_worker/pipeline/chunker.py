@@ -30,31 +30,33 @@ ABBREVIATIONS = (
     "pp.",
 )
 
+ABBR_RE = re.compile(
+    r"(?<![A-Za-z0-9])(" + "|".join(re.escape(a) for a in ABBREVIATIONS) + r")",
+    re.IGNORECASE,
+)
+
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9(\[\"'$])")
 
 
 def split_into_sentences(text: str) -> list[str]:
     """Split English academic prose into sentences while preserving common abbreviations."""
-    protected = text
-    placeholders: list[tuple[str, str]] = []
-    for idx, abbr in enumerate(ABBREVIATIONS):
-        token = f"__ABBR_{idx}__"
-        if re.search(re.escape(abbr), protected, re.IGNORECASE):
-            protected = re.sub(
-                re.escape(abbr),
-                lambda m, tok=token: placeholders.append((tok, m.group(0))) or tok,
-                protected,
-                flags=re.IGNORECASE,
-            )
+    placeholders: dict[str, str] = {}
 
+    def _stash(match: re.Match[str]) -> str:
+        token = f"__ABBR_{len(placeholders)}__"
+        placeholders[token] = match.group(0)
+        return token
+
+    protected = ABBR_RE.sub(_stash, text)
     raw_parts = [p.strip() for p in SENTENCE_SPLIT_RE.split(protected) if p.strip()]
+    if not raw_parts:
+        return [text]
+
+    restore_re = re.compile(r"__ABBR_\d+__")
     sentences: list[str] = []
     for part in raw_parts:
-        restored = part
-        for token, orig in reversed(placeholders):
-            restored = restored.replace(token, orig)
-        sentences.append(restored)
-    return sentences if sentences else [text]
+        sentences.append(restore_re.sub(lambda m: placeholders.get(m.group(0), m.group(0)), part))
+    return sentences
 
 
 def chunk_long_blocks(

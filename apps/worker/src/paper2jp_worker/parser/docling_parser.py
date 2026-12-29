@@ -113,16 +113,33 @@ def _vertical_overlap_ratio(
     return overlap / min_h
 
 
+def _save_optimized_png(img: Image.Image, target_path: Path, max_width: int = 2000) -> None:
+    rgb = img.convert("RGB")
+    try:
+        if rgb.width > max_width:
+            ratio = max_width / float(rgb.width)
+            rgb = rgb.resize((max_width, max(1, int(rgb.height * ratio))), Image.LANCZOS)
+        rgb.save(target_path, format="PNG", optimize=True)
+    finally:
+        rgb.close()
+
+
 def _stitch_images_horizontally(left_path: Path, right_img: Image.Image) -> None:
-    left_img = Image.open(left_path).convert("RGB")
+    with Image.open(left_path) as left_raw:
+        left_img = left_raw.convert("RGB")
     right_rgb = right_img.convert("RGB")
     gap = 18
     canvas_w = left_img.width + gap + right_rgb.width
     canvas_h = max(left_img.height, right_rgb.height)
     canvas = Image.new("RGB", (canvas_w, canvas_h), color=(255, 255, 255))
-    canvas.paste(left_img, (0, (canvas_h - left_img.height) // 2))
-    canvas.paste(right_rgb, (left_img.width + gap, (canvas_h - right_rgb.height) // 2))
-    canvas.save(left_path, format="PNG")
+    try:
+        canvas.paste(left_img, (0, (canvas_h - left_img.height) // 2))
+        canvas.paste(right_rgb, (left_img.width + gap, (canvas_h - right_rgb.height) // 2))
+        _save_optimized_png(canvas, left_path)
+    finally:
+        left_img.close()
+        right_rgb.close()
+        canvas.close()
 
 
 def _extract_table_grid(item: Any) -> tuple[str, list[str], list[list[str]]]:
@@ -362,7 +379,7 @@ def convert_docling_document(doc: Any, asset_output_dir: Path) -> ParsedDocument
             image_name: str | None = None
             if img is not None:
                 image_name = f"{asset_id}.png"
-                img.convert("RGB").save(asset_output_dir / image_name, format="PNG")
+                _save_optimized_png(img, asset_output_dir / image_name)
 
             asset = DocumentAsset(
                 id=asset_id,
@@ -561,19 +578,35 @@ class DoclingPdfParser:
         device: str = "auto",
         do_ocr: bool = False,
         formula_enrichment: bool = False,
+        images_scale: float = 1.5,
+        table_mode: str = "fast",
+        num_threads: int = 0,
+        max_pages: int = 120,
+        timeout_sec: float = 300.0,
     ) -> None:
         self.device = device
         self.do_ocr = do_ocr
         self.formula_enrichment = formula_enrichment
+        self.images_scale = images_scale
+        self.table_mode = table_mode
+        self.num_threads = num_threads
+        self.max_pages = max_pages
+        self.timeout_sec = timeout_sec
         self._converter: Any | None = None
 
     def _get_converter(self) -> Any:
         if self._converter is not None:
             return self._converter
+        import os
+
         try:
             from docling.datamodel.accelerator_options import AcceleratorOptions
             from docling.datamodel.base_models import InputFormat
-            from docling.datamodel.pipeline_options import PdfPipelineOptions
+            from docling.datamodel.pipeline_options import (
+                PdfPipelineOptions,
+                TableFormerMode,
+                TableStructureOptions,
+            )
             from docling.document_converter import DocumentConverter, PdfFormatOption
         except ImportError as exc:
             raise RuntimeError(
@@ -581,14 +614,21 @@ class DoclingPdfParser:
                 "`uv sync --extra docling` or set PARSER_BACKEND=lightweight for dev/CI."
             ) from exc
 
+        threads = self.num_threads if self.num_threads > 0 else max(2, min(8, os.cpu_count() or 4))
+        mode = TableFormerMode.FAST if self.table_mode == "fast" else TableFormerMode.ACCURATE
+
         pipeline_options = PdfPipelineOptions(
             do_table_structure=True,
+            table_structure_options=TableStructureOptions(mode=mode),
             do_formula_enrichment=self.formula_enrichment,
+            generate_page_images=False,
             generate_picture_images=True,
-            images_scale=2.0,
+            images_scale=self.images_scale,
             do_ocr=self.do_ocr,
-            accelerator_options=AcceleratorOptions(device=self.device),
+            accelerator_options=AcceleratorOptions(device=self.device, num_threads=threads),
         )
+        if hasattr(pipeline_options, "document_timeout") and self.timeout_sec > 0:
+            pipeline_options.document_timeout = self.timeout_sec
 
         self._converter = DocumentConverter(
             format_options={
@@ -598,6 +638,28 @@ class DoclingPdfParser:
         return self._converter
 
     def parse(self, pdf_path: Path, asset_output_dir: Path) -> ParsedDocument:
+        import gc
+        import inspect
+
         converter = self._get_converter()
-        result = converter.convert(str(pdf_path))
-        return convert_docling_document(result.document, asset_output_dir)
+        convert_kwargs: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(converter.convert)
+            if "max_num_pages" in sig.parameters and self.max_pages > 0:
+                convert_kwargs["max_num_pages"] = self.max_pages
+        except (TypeError, ValueError):
+            pass
+
+        result = converter.convert(str(pdf_path), **convert_kwargs)
+        try:
+            return convert_docling_document(result.document, asset_output_dir)
+        finally:
+            del result
+            gc.collect()
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
