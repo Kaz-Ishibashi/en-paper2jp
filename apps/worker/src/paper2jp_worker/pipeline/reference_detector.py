@@ -3,13 +3,19 @@ from __future__ import annotations
 import re
 
 from paper2jp_worker.models import DocumentBlock, DocumentSection
+from paper2jp_worker.pipeline.text_cleanup import normalize_pdf_text
 
 REFERENCES_HEADING_RE = re.compile(
     r"^(?:\d+(?:\.\d+)*\.?\s*)?(references|bibliography|works cited)\s*$",
     re.IGNORECASE,
 )
-APPENDIX_HEADING_RE = re.compile(
-    r"^(?:[A-Z\d]+(?:\.\d+)*\.?\s*)?(appendix|supplementary|acknowledg(?:e)?ments)\b",
+POST_REFERENCES_HEADING_RE = re.compile(
+    r"^(?:[A-Z\d]+(?:\.\d+)*\.?\s*)?"
+    r"(tables?|figures?|figure\s+legends?|figure\s+captions?"
+    r"|appendix|supplementary(?:\s+(?:files?|materials?|information|tables?|figures?))?"
+    r"|declarations?|acknowledg(?:e)?ments?"
+    r"|author\s+contributions?|competing\s+interests?"
+    r"|data\s+availability|code\s+availability)\b",
     re.IGNORECASE,
 )
 
@@ -25,8 +31,9 @@ def detect_sections_and_references(
 
     for block in blocks:
         if block.kind == "heading":
-            is_ref = bool(REFERENCES_HEADING_RE.match(block.source_en.strip()))
-            is_after_ref = bool(APPENDIX_HEADING_RE.match(block.source_en.strip()))
+            heading_norm = normalize_pdf_text(block.source_en)
+            is_ref = bool(REFERENCES_HEADING_RE.match(heading_norm))
+            is_after_ref = bool(POST_REFERENCES_HEADING_RE.match(heading_norm))
             if is_ref:
                 in_references = True
             elif is_after_ref:
@@ -38,8 +45,8 @@ def detect_sections_and_references(
                 DocumentSection(
                     id=sec_id,
                     level=block.level or 1,
-                    title_en=block.source_en,
-                    title_ja=block.source_en if is_ref else "",
+                    title_en=heading_norm,
+                    title_ja=heading_norm if is_ref else "",
                     block_id=block.id,
                     is_references=is_ref,
                 )
@@ -47,9 +54,10 @@ def detect_sections_and_references(
             updated_blocks.append(
                 block.model_copy(
                     update={
+                        "source_en": heading_norm,
                         "section_id": sec_id,
                         "skip_translation": True if is_ref else block.skip_translation,
-                        "target_ja": block.source_en if is_ref else block.target_ja,
+                        "target_ja": heading_norm if is_ref else block.target_ja,
                     }
                 )
             )

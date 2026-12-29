@@ -71,6 +71,7 @@ def process_job(
             translation_style=job.translation_style,
             glossary=job.glossary,
             history_window_size=settings.history_window_size,
+            translation_concurrency=settings.translation_concurrency,
             max_chunk_words=settings.max_chunk_words,
             max_chunk_sentences=settings.max_chunk_sentences,
             progress_cb=on_progress,

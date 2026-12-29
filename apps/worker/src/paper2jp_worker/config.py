@@ -13,6 +13,7 @@ class WorkerSettings(BaseSettings):
     parser_backend: Literal["docling", "lightweight"] = "docling"
     docling_device: Literal["auto", "cpu", "cuda"] = "auto"
     docling_do_ocr: bool = False
+    docling_formula_enrichment: bool = False
 
     translator_backend: Literal["vllm_plamo", "llamacpp_plamo", "mock"] = "vllm_plamo"
     vllm_base_url: str = "http://vllm:8000"
@@ -22,6 +23,7 @@ class WorkerSettings(BaseSettings):
     llamacpp_base_url: str = "http://localhost:8080"
 
     worker_poll_interval_sec: float = 2.0
+    translation_concurrency: int = 4
     history_window_size: int = 4
     max_chunk_words: int = 160
     max_chunk_sentences: int = 4

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import logging
+import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from paper2jp_worker.config import WorkerSettings
@@ -28,12 +31,17 @@ from paper2jp_worker.translator.llamacpp_plamo import LlamaCppPlamoTranslator
 from paper2jp_worker.translator.mock_translator import MockTranslator
 from paper2jp_worker.translator.vllm_plamo import VllmPlamoTranslator
 
+logger = logging.getLogger("paper2jp-worker")
 ProgressCallback = Callable[[str, int, int, str], None]
 
 
 def build_parser(settings: WorkerSettings) -> PdfParser:
     if settings.parser_backend == "docling":
-        return DoclingPdfParser(device=settings.docling_device, do_ocr=settings.docling_do_ocr)
+        return DoclingPdfParser(
+            device=settings.docling_device,
+            do_ocr=settings.docling_do_ocr,
+            formula_enrichment=settings.docling_formula_enrichment,
+        )
     return LightweightPdfParser()
 
 
@@ -86,6 +94,7 @@ def run_paper_pipeline(
     translation_style: TranslationStyle,
     glossary: list[GlossaryTerm],
     history_window_size: int = 4,
+    translation_concurrency: int = 4,
     max_chunk_words: int = 160,
     max_chunk_sentences: int = 4,
     progress_cb: ProgressCallback | None = None,
@@ -94,9 +103,14 @@ def run_paper_pipeline(
         if progress_cb:
             progress_cb(status, current, total, message)
 
-    report("parsing", 0, 1, "PDF構造を解析中...")
-    parsed = parser.parse(pdf_path, asset_output_dir)
+    t_start = time.perf_counter()
 
+    report("parsing", 0, 1, "PDF構造を解析中...")
+    t_parse_start = time.perf_counter()
+    parsed = parser.parse(pdf_path, asset_output_dir)
+    parse_sec = time.perf_counter() - t_parse_start
+
+    t_post_start = time.perf_counter()
     chunked_blocks = chunk_long_blocks(
         parsed.blocks,
         max_words=max_chunk_words,
@@ -104,54 +118,130 @@ def run_paper_pipeline(
     )
     sections, sectioned_blocks = detect_sections_and_references(chunked_blocks)
     linked_blocks, linked_assets = link_asset_references(sectioned_blocks, parsed.assets)
+    postprocess_sec = time.perf_counter() - t_post_start
 
     section_titles: dict[str, str] = {s.id: s.title_en for s in sections}
 
-    # Count translatable work items for accurate progress tracking
-    translatable_blocks = sum(1 for b in linked_blocks if not b.skip_translation)
-    translatable_captions = sum(1 for a in linked_assets if a.caption_en.strip())
-    translatable_cells = sum(
-        1
-        for a in linked_assets
-        if a.kind == "table"
-        for cell in [*a.table_headers_en, *(c for row in a.table_rows_en for c in row)]
-        if not is_numeric_only_cell(cell)
-    )
-    extra_meta = (1 if parsed.title_en.strip() else 0) + (1 if parsed.abstract_en.strip() else 0)
-    total_units = max(
-        1, extra_meta + translatable_blocks + translatable_captions + translatable_cells
-    )
-    completed = 0
+    # Exact-match cache for repeated short/identical strings (especially merged table headers).
+    # Body paragraphs stay uncached so context/history remains consistent.
+    exact_cache: dict[tuple[str, TranslationStyle], str] = {}
+    translation_calls = 0
+    cache_hits = 0
+    total_source_chars = 0
+    skipped_blocks = sum(1 for b in linked_blocks if b.skip_translation)
 
-    report("translating", completed, total_units, "タイトル・要旨を翻訳中...")
+    def count_call(text: str) -> None:
+        nonlocal translation_calls, total_source_chars
+        translation_calls += 1
+        total_source_chars += len(text)
 
-    title_ja = ""
-    if parsed.title_en.strip():
-        title_ja = _translate_with_math(
-            translator,
-            parsed.title_en,
-            style=translation_style,
-            context="学術論文のタイトル",
-            history=None,
-            glossary=glossary,
-        )
-        completed += 1
-
-    abstract_ja = ""
-    if parsed.abstract_en.strip():
-        abstract_ja = _translate_with_math(
-            translator,
-            parsed.abstract_en,
-            style=translation_style,
-            context=f"論文タイトル: {parsed.title_en} / 要旨(Abstract)",
-            history=None,
-            glossary=glossary,
-        )
-        completed += 1
-
+    # Collect unique independent texts (title, abstract, headings, captions, table cells)
+    # and translate them concurrently to exploit vLLM continuous batching.
     base_context = f"論文タイトル: {parsed.title_en}"
     if parsed.abstract_en.strip():
         base_context += f"\n要旨: {parsed.abstract_en[:500]}"
+
+    unique_jobs: dict[tuple[str, TranslationStyle], tuple[str, str]] = {}
+
+    def queue_unique(text: str, ctx: str) -> None:
+        stripped = text.strip()
+        if not stripped:
+            return
+        key = (stripped, translation_style)
+        if key not in unique_jobs:
+            unique_jobs[key] = (stripped, ctx)
+
+    if parsed.title_en.strip():
+        queue_unique(parsed.title_en, "学術論文のタイトル")
+    if parsed.abstract_en.strip():
+        queue_unique(parsed.abstract_en, f"論文タイトル: {parsed.title_en} / 要旨(Abstract)")
+    for b in linked_blocks:
+        if not b.skip_translation and b.kind == "heading":
+            queue_unique(b.source_en, base_context)
+    for a in linked_assets:
+        if a.caption_en.strip():
+            queue_unique(a.caption_en, f"{base_context}\n{a.label} のキャプション")
+        if a.kind == "table":
+            for h in a.table_headers_en:
+                if not is_numeric_only_cell(h):
+                    queue_unique(h, f"{base_context}\n{a.label} の表見出し")
+            for row in a.table_rows_en:
+                for cell in row:
+                    if not is_numeric_only_cell(cell):
+                        queue_unique(cell, f"{base_context}\n{a.label} の表セル")
+
+    seq_blocks = sum(1 for b in linked_blocks if not b.skip_translation and b.kind != "heading")
+    total_units = max(1, len(unique_jobs) + seq_blocks)
+    completed = 0
+
+    t_translate_start = time.perf_counter()
+    report("translating", completed, total_units, "タイトル・見出し・図表を翻訳中...")
+
+    max_workers = max(1, translation_concurrency)
+    if unique_jobs:
+        items = list(unique_jobs.items())
+        if max_workers == 1 or len(items) == 1:
+            for key, (src, ctx) in items:
+                exact_cache[key] = _translate_with_math(
+                    translator,
+                    src,
+                    style=translation_style,
+                    context=ctx,
+                    history=None,
+                    glossary=glossary,
+                )
+                count_call(src)
+                completed += 1
+                report(
+                    "translating",
+                    completed,
+                    total_units,
+                    f"見出し・図表を翻訳中 ({completed}/{total_units})",
+                )
+        else:
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = [
+                    (
+                        key,
+                        src,
+                        executor.submit(
+                            _translate_with_math,
+                            translator,
+                            src,
+                            style=translation_style,
+                            context=ctx,
+                            history=None,
+                            glossary=glossary,
+                        ),
+                    )
+                    for key, (src, ctx) in items
+                ]
+                for key, src, fut in futures:
+                    exact_cache[key] = fut.result()
+                    count_call(src)
+                    completed += 1
+                    if completed % 4 == 0 or completed == len(items):
+                        report(
+                            "translating",
+                            completed,
+                            total_units,
+                            f"見出し・図表を翻訳中 ({completed}/{total_units})",
+                        )
+
+    def lookup_cached(text: str) -> str:
+        nonlocal cache_hits
+        stripped = text.strip()
+        if not stripped:
+            return ""
+        key = (stripped, translation_style)
+        if key in exact_cache:
+            cache_hits += 1
+            return exact_cache[key]
+        return ""
+
+    title_ja = lookup_cached(parsed.title_en)
+    abstract_ja = lookup_cached(parsed.abstract_en)
+    # Exclude title and abstract from table/cell duplicate hit metric conceptually (both use cache)
 
     history: list[tuple[str, str]] = []
     translated_blocks: list[DocumentBlock] = []
@@ -160,6 +250,13 @@ def run_paper_pipeline(
     for block in linked_blocks:
         if block.skip_translation:
             translated_blocks.append(block)
+            continue
+
+        if block.kind == "heading":
+            target_ja = lookup_cached(block.source_en)
+            if block.section_id:
+                section_ja_by_id[block.section_id] = target_ja
+            translated_blocks.append(block.model_copy(update={"target_ja": target_ja}))
             continue
 
         sec_title = section_titles.get(block.section_id or "", "")
@@ -173,10 +270,9 @@ def run_paper_pipeline(
             history=history[-history_window_size:] if block.kind == "paragraph" else None,
             glossary=glossary,
         )
+        count_call(block.source_en)
         completed += 1
-        if block.kind == "heading" and block.section_id:
-            section_ja_by_id[block.section_id] = target_ja
-        elif block.kind == "paragraph":
+        if block.kind == "paragraph":
             history.append((block.source_en, target_ja))
             if len(history) > history_window_size:
                 history.pop(0)
@@ -191,67 +287,16 @@ def run_paper_pipeline(
 
     translated_assets: list[DocumentAsset] = []
     for asset in linked_assets:
-        caption_ja = ""
-        if asset.caption_en.strip():
-            caption_ja = _translate_with_math(
-                translator,
-                asset.caption_en,
-                style=translation_style,
-                context=f"{base_context}\n{asset.label} のキャプション",
-                history=None,
-                glossary=glossary,
-            )
-            completed += 1
-            report(
-                "translating",
-                completed,
-                total_units,
-                f"図表キャプションを翻訳中 ({completed}/{total_units})",
-            )
-
+        caption_ja = lookup_cached(asset.caption_en) if asset.caption_en.strip() else ""
         headers_ja: list[str] = []
         rows_ja: list[list[str]] = []
         if asset.kind == "table":
             for h in asset.table_headers_en:
-                if is_numeric_only_cell(h):
-                    headers_ja.append(h)
-                else:
-                    headers_ja.append(
-                        _translate_with_math(
-                            translator,
-                            h,
-                            style=translation_style,
-                            context=f"{base_context}\n{asset.label} の表見出し",
-                            history=None,
-                            glossary=glossary,
-                        )
-                    )
-                    completed += 1
+                headers_ja.append(h if is_numeric_only_cell(h) else lookup_cached(h))
             for row in asset.table_rows_en:
-                new_row: list[str] = []
-                for cell in row:
-                    if is_numeric_only_cell(cell):
-                        new_row.append(cell)
-                    else:
-                        new_row.append(
-                            _translate_with_math(
-                                translator,
-                                cell,
-                                style=translation_style,
-                                context=f"{base_context}\n{asset.label} の表セル",
-                                history=None,
-                                glossary=glossary,
-                            )
-                        )
-                        completed += 1
-                rows_ja.append(new_row)
-            report(
-                "translating",
-                completed,
-                total_units,
-                f"表データを翻訳中 ({completed}/{total_units})",
-            )
-
+                rows_ja.append(
+                    [cell if is_numeric_only_cell(cell) else lookup_cached(cell) for cell in row]
+                )
         translated_assets.append(
             asset.model_copy(
                 update={
@@ -261,6 +306,26 @@ def run_paper_pipeline(
                 }
             )
         )
+
+    translate_sec = time.perf_counter() - t_translate_start
+    total_sec = time.perf_counter() - t_start
+    # Subtract the initial 1 lookup per unique item so cache_hits reflects *saved* duplicate calls.
+    saved_duplicates = max(0, cache_hits - len(unique_jobs))
+    logger.info(
+        "[timing] paper=%s pages=%d parse=%.2fs post=%.3fs translate=%.2fs total=%.2fs "
+        "calls=%d unique_batch=%d dedup_saved=%d skipped_blocks=%d chars=%d",
+        paper_id,
+        parsed.page_count,
+        parse_sec,
+        postprocess_sec,
+        translate_sec,
+        total_sec,
+        translation_calls,
+        len(unique_jobs),
+        saved_duplicates,
+        skipped_blocks,
+        total_source_chars,
+    )
 
     return DocumentIR(
         schema_version="1.0",
