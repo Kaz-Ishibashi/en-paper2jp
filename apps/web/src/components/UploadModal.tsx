@@ -170,6 +170,7 @@ export function UploadModal({
                 <option value="">適用しない</option>
                 {glossaries.map((g) => (
                   <option key={g.id} value={g.id}>
+                    {g.visibility === "lab" && !g.isOwner ? "[研究室共有] " : ""}
                     {g.name}（{g.entryCount}語）
                   </option>
                 ))}
