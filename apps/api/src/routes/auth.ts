@@ -37,10 +37,21 @@ function checkAuthRateLimit(ip: string): boolean {
   return true;
 }
 
-function getClientKey(headers: Headers): string {
+export function getClientKey(headers: Headers): string {
+  // nginx overwrites X-Real-IP with $remote_addr, so it cannot be spoofed by clients.
+  const realIp = headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp;
+  // The leftmost X-Forwarded-For entry is client-controlled; only trust the hop
+  // appended by the nearest proxy (rightmost).
   const fwd = headers.get("x-forwarded-for");
-  if (fwd) return fwd.split(",")[0]?.trim() || "unknown";
-  return headers.get("x-real-ip")?.trim() || "local";
+  if (fwd) {
+    const hops = fwd
+      .split(",")
+      .map((h) => h.trim())
+      .filter(Boolean);
+    return hops[hops.length - 1] ?? "unknown";
+  }
+  return "local";
 }
 
 function isPgUniqueViolation(err: unknown): boolean {

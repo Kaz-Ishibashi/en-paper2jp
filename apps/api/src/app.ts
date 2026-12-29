@@ -55,7 +55,11 @@ export function createApp(deps: AppDeps) {
         const isLogout = reqPath === "/api/auth/logout" && c.req.method === "POST";
         if (!isMultipartUpload && !isLogout) {
           const contentType = c.req.header("content-type");
-          if (contentType && !contentType.toLowerCase().startsWith("application/json")) {
+          const isDeleteWithoutBody = c.req.method === "DELETE" && !contentType;
+          if (
+            !isDeleteWithoutBody &&
+            (!contentType || !contentType.toLowerCase().startsWith("application/json"))
+          ) {
             return c.json(
               { error: "Content-Type は application/json を指定してください" },
               415,

@@ -9,6 +9,7 @@ import { hashPassword, verifyPassword } from "../src/auth/password.js";
 import type { AppConfig } from "../src/config.js";
 import { createDatabase } from "../src/db/index.js";
 import { runMigrations } from "../src/db/migrate.js";
+import { getClientKey } from "../src/routes/auth.js";
 import { LocalVolumeStorage } from "../src/storage/local.js";
 
 const scryptAsync = promisify(crypto.scrypt) as (
@@ -527,6 +528,26 @@ describe.skipIf(!runIntegration)("API integration tests", () => {
         })
       ).status,
     ).toBe(415);
+    expect(
+      (
+        await app.request("/api/papers/00000000-0000-0000-0000-000000000001", {
+          method: "PATCH",
+          body: "{}",
+        })
+      ).status,
+    ).toBe(415);
+    // Rate-limit IP key extraction: prefer x-real-ip, else rightmost x-forwarded-for hop
+    expect(
+      getClientKey(
+        new Headers({
+          "x-real-ip": "203.0.113.10",
+          "x-forwarded-for": "198.51.100.1, 203.0.113.99",
+        }),
+      ),
+    ).toBe("203.0.113.10");
+    expect(
+      getClientKey(new Headers({ "x-forwarded-for": "198.51.100.1, 203.0.113.99" })),
+    ).toBe("203.0.113.99");
 
     const stamp = Date.now();
     const ownerEmail = `p25-owner-${stamp}@example.local`;
@@ -745,6 +766,85 @@ describe.skipIf(!runIntegration)("API integration tests", () => {
       diffJson.paper.id,
     ]);
     expect(irCheck.rows[0]?.ir_storage_key).toBe(`papers/${diffJson.paper.id}/document.ir.json`);
+    const diffIrRaw = await fs.readFile(
+      path.join(tmpDir, `papers/${diffJson.paper.id}/document.ir.json`),
+      "utf-8",
+    );
+    const diffIr = JSON.parse(diffIrRaw) as {
+      metadata: { title_ja: string; abstract_ja: string };
+      blocks: Array<{ target_ja: string }>;
+    };
+    expect(diffIr.metadata.title_ja).toBe("");
+    expect(diffIr.metadata.abstract_ja).toBe("");
+    expect(diffIr.blocks[0]?.target_ja).toBe("");
+
+    // Marking the parse-only reused paper as failed (partial_ready=false) and retranslating
+    // must keep partial_ready=false so GET /document stays 409.
+    await pool.query(
+      "UPDATE translation_jobs SET status = 'failed', completed_at = NOW() WHERE paper_id = $1",
+      [diffJson.paper.id],
+    );
+    await pool.query(
+      "UPDATE papers SET status = 'failed', partial_ready = false WHERE id = $1",
+      [diffJson.paper.id],
+    );
+    const retryDiff = await app.request(`/api/papers/${diffJson.paper.id}/retranslate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({}),
+    });
+    expect(retryDiff.status).toBe(202);
+    const retryDiffState = await pool.query(
+      "SELECT status, partial_ready FROM papers WHERE id = $1",
+      [diffJson.paper.id],
+    );
+    expect(retryDiffState.rows[0]?.partial_ready).toBe(false);
+    const doc409 = await app.request(`/api/papers/${diffJson.paper.id}/document`, {
+      headers: { Cookie: ownerCookie },
+    });
+    expect(doc409.status).toBe(409);
+
+    // Editing the glossary invalidates exact SHA-256 reuse (instantReady: false) and strips IR
+    const addTermRes = await app.request(`/api/glossaries/${privGlossary.id}/entries`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        sourceTerm: "novel biomarker",
+        targetTerm: "新規バイオマーカー",
+        note: "",
+      }),
+    });
+    expect(addTermRes.status).toBe(201);
+
+    const formChangedGlossary = new FormData();
+    formChangedGlossary.append(
+      "file",
+      new File([uniquePdfBytes], "p25-changed-gloss.pdf", { type: "application/pdf" }),
+    );
+    formChangedGlossary.append("title", "Changed Glossary Paper");
+    formChangedGlossary.append("translationStyle", "plain");
+    formChangedGlossary.append("glossaryId", privGlossary.id);
+    const upChangedGlossary = await app.request("/api/papers", {
+      method: "POST",
+      headers: { Cookie: ownerCookie },
+      body: formChangedGlossary,
+    });
+    expect(upChangedGlossary.status).toBe(201);
+    const changedJson = (await upChangedGlossary.json()) as {
+      instantReady: boolean;
+      reused: boolean;
+      paper: { id: string; status: string };
+    };
+    expect(changedJson.reused).toBe(true);
+    expect(changedJson.instantReady).toBe(false);
+    expect(changedJson.paper.status).toBe("queued");
+    const changedIr = JSON.parse(
+      await fs.readFile(
+        path.join(tmpDir, `papers/${changedJson.paper.id}/document.ir.json`),
+        "utf-8",
+      ),
+    ) as { blocks: Array<{ target_ja: string }> };
+    expect(changedIr.blocks[0]?.target_ja).toBe("");
 
     // 7. Concurrent POST /retranslate -> one 202 and one 409
     const [r1, r2] = await Promise.all([

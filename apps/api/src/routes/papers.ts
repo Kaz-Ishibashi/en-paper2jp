@@ -12,6 +12,7 @@ import {
   UpdatePaperInputSchema,
   UpsertAnnotationInputSchema,
   type BlockAnnotation,
+  type DocumentIR,
   type HighlightColor,
   type JobSummary,
   type JobType,
@@ -59,6 +60,35 @@ function isPgUniqueViolation(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const e = err as { code?: string; cause?: { code?: string } };
   return e.code === "23505" || e.cause?.code === "23505";
+}
+
+function canonicalizeGlossarySnapshot(items: GlossarySnapshotItem[]): string {
+  const normalized = items
+    .map((item) => ({
+      source: item.source.trim(),
+      target: item.target.trim(),
+    }))
+    .sort((a, b) => a.source.localeCompare(b.source) || a.target.localeCompare(b.target));
+  return JSON.stringify(normalized);
+}
+
+function stripTranslationsFromIr(ir: DocumentIR): DocumentIR {
+  return {
+    ...ir,
+    metadata: {
+      ...ir.metadata,
+      title_ja: "",
+      abstract_ja: "",
+    },
+    sections: ir.sections.map((s) => ({ ...s, title_ja: "" })),
+    blocks: ir.blocks.map((b) => (b.skip_translation ? b : { ...b, target_ja: "" })),
+    assets: ir.assets.map((a) => ({
+      ...a,
+      caption_ja: "",
+      table_headers_ja: [],
+      table_rows_ja: [],
+    })),
+  };
 }
 
 function sanitizeDownloadFilename(title: string): string {
@@ -436,10 +466,39 @@ export const paperRoutes = new Hono<AppBindings>()
         )
         .orderBy(desc(papers.updatedAt));
 
+      const donorIds = donorRows.map((d) => d.id);
+      const donorJobs =
+        donorIds.length > 0
+          ? await db
+              .selectDistinctOn([translationJobs.paperId], {
+                paperId: translationJobs.paperId,
+                glossarySnapshotJson: translationJobs.glossarySnapshotJson,
+              })
+              .from(translationJobs)
+              .where(
+                and(
+                  inArray(translationJobs.paperId, donorIds),
+                  eq(translationJobs.jobType, "full"),
+                  eq(translationJobs.status, "ready"),
+                ),
+              )
+              .orderBy(
+                translationJobs.paperId,
+                desc(translationJobs.completedAt),
+                desc(translationJobs.createdAt),
+              )
+          : [];
+      const donorSnapshotByPaper = new Map(
+        donorJobs.map((j) => [
+          j.paperId,
+          canonicalizeGlossarySnapshot(j.glossarySnapshotJson ?? []),
+        ]),
+      );
+      const targetSnapshotKey = canonicalizeGlossarySnapshot(glossarySnapshot);
       const exactDonor = donorRows.find(
         (d) =>
           d.translationStyle === translationStyle &&
-          (d.glossaryId ?? null) === (glossaryId ?? null),
+          donorSnapshotByPaper.get(d.id) === targetSnapshotKey,
       );
       const donor = exactDonor ?? donorRows[0] ?? null;
       if (donor && donor.irStorageKey && (await storage.exists(donor.irStorageKey))) {
@@ -451,7 +510,9 @@ export const paperRoutes = new Hono<AppBindings>()
             `papers/${donor.id}/assets`,
             `papers/${paperId}/assets`,
           );
-          const clonedIr = { ...donorParsed.data, paper_id: paperId };
+          const clonedIr = exactDonor
+            ? { ...donorParsed.data, paper_id: paperId }
+            : stripTranslationsFromIr({ ...donorParsed.data, paper_id: paperId });
           await storage.putBuffer(
             targetIrKey,
             Buffer.from(JSON.stringify(clonedIr, null, 2), "utf-8"),
@@ -463,6 +524,7 @@ export const paperRoutes = new Hono<AppBindings>()
       }
     } catch {
       // Fall through to normal fresh pipeline if donor copy fails
+      await storage.deletePrefix(`papers/${paperId}/assets`).catch(() => undefined);
       reusedIrKey = null;
       reusedPageCount = 0;
       instantReady = false;
@@ -1019,6 +1081,7 @@ export const paperRoutes = new Hono<AppBindings>()
               id: papers.id,
               status: papers.status,
               irStorageKey: papers.irStorageKey,
+              partialReady: papers.partialReady,
             })
             .from(papers)
             .where(eq(papers.id, id))
@@ -1041,7 +1104,7 @@ export const paperRoutes = new Hono<AppBindings>()
             return { kind: "conflict" as const };
           }
 
-          const keepPartial = Boolean(locked.irStorageKey) && !forceReparse;
+          const keepPartial = Boolean(locked.irStorageKey) && locked.partialReady && !forceReparse;
           await tx
             .update(papers)
             .set({
