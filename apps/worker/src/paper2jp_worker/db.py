@@ -31,6 +31,22 @@ class ClaimedJob:
     custom_context: str | None = None
     ir_storage_key: str | None = None
     force_reparse: bool = False
+    # True when the paper already has a completed full translation (a previous
+    # 'ready' full job). Such papers must never have their readable IR replaced by
+    # partial progressive flushes, and a failed retranslation falls back to 'ready'.
+    has_completed_translation: bool = False
+
+
+# SQL predicate (expects papers aliased/visible as `papers`) telling whether a paper
+# has ever completed a full translation. Used to decide failure fallbacks.
+_HAS_COMPLETED_SQL = """
+EXISTS (
+  SELECT 1 FROM translation_jobs done
+  WHERE done.paper_id = papers.id
+    AND done.job_type = 'full'
+    AND done.status = 'ready'
+)
+"""
 
 
 def recover_stuck_jobs(
@@ -69,15 +85,19 @@ def recover_stuck_jobs(
             )
             if job_type != "block":
                 cur.execute(
-                    """
+                    f"""
                     UPDATE papers
                     SET status = CASE
-                          WHEN ir_storage_key IS NOT NULL THEN 'ready'
+                          WHEN {_HAS_COMPLETED_SQL} THEN 'ready'
                           ELSE 'failed'
                         END,
                         error_message = CASE
-                          WHEN ir_storage_key IS NOT NULL THEN error_message
+                          WHEN {_HAS_COMPLETED_SQL} THEN NULL
                           ELSE '処理がタイムアウトまたは異常終了を繰り返しました'
+                        END,
+                        partial_ready = CASE
+                          WHEN {_HAS_COMPLETED_SQL} THEN true
+                          ELSE partial_ready
                         END,
                         updated_at = NOW()
                     WHERE id = %s
@@ -134,7 +154,13 @@ def claim_next_job(conn: psycopg.Connection[Any]) -> ClaimedJob | None:
                    j.translation_style,
                    j.glossary_snapshot_json,
                    p.pdf_storage_key,
-                   p.ir_storage_key
+                   p.ir_storage_key,
+                   EXISTS (
+                     SELECT 1 FROM translation_jobs done
+                     WHERE done.paper_id = j.paper_id
+                       AND done.job_type = 'full'
+                       AND done.status = 'ready'
+                   ) AS has_completed
             FROM translation_jobs j
             JOIN papers p ON p.id = j.paper_id
             WHERE j.status = 'queued'
@@ -211,6 +237,7 @@ def claim_next_job(conn: psycopg.Connection[Any]) -> ClaimedJob | None:
         custom_context=str(row["custom_context"]) if row["custom_context"] else None,
         ir_storage_key=ir_storage_key,
         force_reparse=force_reparse,
+        has_completed_translation=bool(row["has_completed"]),
     )
 
 
@@ -377,17 +404,23 @@ def mark_job_failed(
             (truncated, job_id),
         )
         if job_type != "block":
-            # Keep previously readable papers intact if a full retranslation fails.
+            # Keep previously completed papers readable if a full retranslation fails.
+            # A first translation that failed midway is surfaced as 'failed' (partial IR
+            # is kept on disk for retry) so it is never presented as a finished result.
             cur.execute(
-                """
+                f"""
                 UPDATE papers
                 SET status = CASE
-                      WHEN ir_storage_key IS NOT NULL AND partial_ready = true THEN 'ready'
+                      WHEN {_HAS_COMPLETED_SQL} THEN 'ready'
                       ELSE 'failed'
                     END,
                     error_message = CASE
-                      WHEN ir_storage_key IS NOT NULL AND partial_ready = true THEN NULL
+                      WHEN {_HAS_COMPLETED_SQL} THEN NULL
                       ELSE %s
+                    END,
+                    partial_ready = CASE
+                      WHEN {_HAS_COMPLETED_SQL} THEN true
+                      ELSE partial_ready
                     END,
                     updated_at = NOW()
                 WHERE id = %s

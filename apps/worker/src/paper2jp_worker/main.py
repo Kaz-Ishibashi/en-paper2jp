@@ -145,6 +145,11 @@ def process_job(
             _write_ir_atomic(ir_path, partial_doc)
             mark_partial_ready(conn, job.paper_id, ir_key, partial_doc.metadata.page_count)
 
+    # Progressive flushes overwrite the readable IR in place. Only allow them while the
+    # paper has never completed a translation; otherwise a retranslation would replace
+    # the user's finished result with half-empty blocks (and keep it on failure).
+    partial_cb = None if job.has_completed_translation else on_partial_ir
+
     try:
         if job.job_type == "block" and job.target_block_id:
             if not ir_path.exists():
@@ -206,7 +211,7 @@ def process_job(
                 translation_concurrency=settings.translation_concurrency,
                 progress_throttle_sec=settings.progress_throttle_sec,
                 progress_cb=on_progress,
-                partial_ir_cb=on_partial_ir,
+                partial_ir_cb=partial_cb,
             )
         else:
             doc_ir = run_paper_pipeline(
@@ -223,7 +228,7 @@ def process_job(
                 max_chunk_sentences=settings.max_chunk_sentences,
                 progress_throttle_sec=settings.progress_throttle_sec,
                 progress_cb=on_progress,
-                partial_ir_cb=on_partial_ir,
+                partial_ir_cb=partial_cb,
             )
 
         with db_lock:

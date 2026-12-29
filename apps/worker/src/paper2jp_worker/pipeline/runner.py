@@ -119,7 +119,12 @@ def _run_batch_fail_fast(
                 abort_event.set()
                 raise exc
     finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+        # Cancel queued tasks and *join* in-flight ones. Running siblings observe
+        # abort_event before their next translation call, so this is bounded by one
+        # request timeout, and guarantees no leaked thread writes a partial IR or
+        # progress row after the caller has recorded the failure.
+        abort_event.set()
+        executor.shutdown(wait=True, cancel_futures=True)
 
 
 def _translate_structured_content(
@@ -160,14 +165,18 @@ def _translate_structured_content(
         if not progress_cb:
             return
         now = time.monotonic()
-        if (
-            force
-            or status != last_stage
-            or current >= total
-            or (now - last_report_at) >= progress_throttle_sec
-        ):
-            last_report_at = now
-            last_stage = status
+        should_emit = False
+        with lock:
+            if (
+                force
+                or status != last_stage
+                or current >= total
+                or (now - last_report_at) >= progress_throttle_sec
+            ):
+                last_report_at = now
+                last_stage = status
+                should_emit = True
+        if should_emit:
             progress_cb(status, current, total, message)
 
     start_time = t_start if t_start is not None else time.perf_counter()
@@ -335,12 +344,13 @@ def _translate_structured_content(
     max_workers = max(1, translation_concurrency)
     t_translate_start = time.perf_counter()
 
-    def bump_progress(msg: str, *, force: bool = False) -> None:
+    def bump_progress(msg: str, *, include_count: bool = False, force: bool = False) -> None:
         nonlocal completed
         with lock:
             completed += 1
             cur = completed
-        report("translating", cur, total_units, msg, force=force)
+        formatted = f"{msg} ({cur}/{total_units})" if include_count else msg
+        report("translating", cur, total_units, formatted, force=force)
 
     def make_unique_task(
         key: tuple[str, TranslationStyle],
@@ -361,6 +371,8 @@ def _translate_structured_content(
             with lock:
                 exact_cache[key] = ja
             record_call(src)
+            if abort_ev.is_set():
+                return
             bump_progress(label)
 
         return _run
@@ -451,8 +463,10 @@ def _translate_structured_content(
                 if len(sec_history) > history_window_size:
                     sec_history.pop(0)
                 record_call(b.source_en)
-                bump_progress(f"本文セクションを並列翻訳中 ({completed}/{total_units})")
-            if partial_ir_cb:
+                if abort_ev.is_set():
+                    return
+                bump_progress("本文セクションを並列翻訳中", include_count=True)
+            if partial_ir_cb and not abort_ev.is_set():
                 partial_ir_cb(build_current_ir())
 
         return _run
@@ -473,7 +487,9 @@ def _translate_structured_content(
             with lock:
                 block_translations[b.id] = ja
             record_call(b.source_en)
-            bump_progress(f"本文・図表を並列翻訳中 ({completed}/{total_units})")
+            if abort_ev.is_set():
+                return
+            bump_progress("本文・図表を並列翻訳中", include_count=True)
 
         return _run
 

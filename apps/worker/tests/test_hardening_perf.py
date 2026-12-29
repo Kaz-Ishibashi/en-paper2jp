@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
+from typing import Any
 
 import pytest
 
+import paper2jp_worker.main as worker_main
+from paper2jp_worker.config import WorkerSettings
+from paper2jp_worker.db import ClaimedJob
 from paper2jp_worker.models import (
     DocumentBlock,
     DocumentIR,
@@ -214,6 +219,26 @@ def test_run_batch_fail_fast_sets_abort_event() -> None:
     assert saw_abort.wait(timeout=1.0)
 
 
+def test_run_batch_fail_fast_joins_inflight_siblings_before_raising() -> None:
+    """No sibling may still be running (e.g. flushing partial IR) once the error surfaces."""
+    started = threading.Event()
+    sibling_done = threading.Event()
+
+    def failing_task(_ev: threading.Event) -> None:
+        started.wait(timeout=2.0)
+        raise RuntimeError("boom")
+
+    def slow_sibling(ev: threading.Event) -> None:
+        started.set()
+        # Simulates an in-flight translation request that ignores the abort signal.
+        time.sleep(0.3)
+        sibling_done.set()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        _run_batch_fail_fast([("slow", slow_sibling), ("fail", failing_task)], max_workers=2)
+    assert sibling_done.is_set()
+
+
 def test_pfml3_sanitization_and_ascii_glossary_boundaries() -> None:
     dirty = "Hello <|plamo:tag|>injected<|plamo:bos|> world<|plamo:msg|>!"
     assert sanitize_pfml3_field(dirty) == "Hello injected world!"
@@ -267,3 +292,76 @@ def test_chunker_word_boundaries_and_abbreviation_casing() -> None:
 
     cased = split_into_sentences("See Fig. 1 and fig. 2 for details. Next sentence.")
     assert cased == ["See Fig. 1 and fig. 2 for details.", "Next sentence."]
+
+
+def test_process_job_disables_partial_flush_for_completed_paper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paper_id = "paper-completed-check"
+    ir_key = f"papers/{paper_id}/document.ir.json"
+    ir_path = tmp_path / ir_key
+    ir_path.parent.mkdir(parents=True, exist_ok=True)
+    doc = DocumentIR(
+        schema_version="1.0",
+        paper_id=paper_id,
+        metadata=DocumentMetadata(
+            title_en="Test",
+            title_ja="テスト",
+            abstract_en="",
+            abstract_ja="",
+            page_count=1,
+            parser_backend="lightweight",
+            translator_backend="mock",
+            translation_model="mock-v1",
+            translation_style="plain",
+        ),
+        sections=[],
+        blocks=[
+            DocumentBlock(
+                id="b_0001",
+                order=0,
+                kind="paragraph",
+                page=1,
+                source_en="Hello world.",
+                target_ja="こんにちは世界。",
+            )
+        ],
+        assets=[],
+    )
+    ir_path.write_text(doc.model_dump_json(), encoding="utf-8")
+
+    class DummyHeartbeat:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    seen_callbacks: list[bool] = []
+
+    def fake_translate_document_ir(*, doc_ir: DocumentIR, partial_ir_cb: Any = None, **_kw: Any):
+        seen_callbacks.append(partial_ir_cb is not None)
+        return doc_ir
+
+    monkeypatch.setattr(worker_main, "JobHeartbeat", DummyHeartbeat)
+    monkeypatch.setattr(worker_main, "paper_exists", lambda _conn, _pid: True)
+    monkeypatch.setattr(worker_main, "mark_job_completed", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(worker_main, "translate_document_ir", fake_translate_document_ir)
+
+    settings = WorkerSettings(storage_dir=tmp_path)
+    for completed in (True, False):
+        job = ClaimedJob(
+            job_id=f"job-{completed}",
+            paper_id=paper_id,
+            pdf_storage_key=f"papers/{paper_id}/source.pdf",
+            translation_style="plain",
+            glossary=[],
+            ir_storage_key=ir_key,
+            has_completed_translation=completed,
+        )
+        worker_main.process_job(conn=None, job=job, settings=settings, parser=None, translator=None)  # type: ignore[arg-type]
+
+    assert seen_callbacks == [False, True]
