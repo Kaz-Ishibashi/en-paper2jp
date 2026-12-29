@@ -1,0 +1,326 @@
+import { useState, type FormEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { GlossaryDomain } from "@en-paper2jp/schema";
+import { api, readApiError } from "../api/client";
+
+const DOMAIN_LABEL: Record<GlossaryDomain, string> = {
+  general: "一般",
+  stem: "理工系",
+  medical: "医療系",
+};
+
+export function GlossaryView() {
+  const queryClient = useQueryClient();
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [newName, setNewName] = useState("");
+  const [newDomain, setNewDomain] = useState<GlossaryDomain>("stem");
+  const [sourceTerm, setSourceTerm] = useState("");
+  const [targetTerm, setTargetTerm] = useState("");
+  const [note, setNote] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const listQuery = useQuery({
+    queryKey: ["glossaries"],
+    queryFn: async () => {
+      const res = await api.api.glossaries.$get();
+      if (!res.ok) throw new Error(await readApiError(res, "用語集の取得に失敗しました"));
+      return (await res.json()).glossaries;
+    },
+  });
+
+  const activeId = selectedId ?? listQuery.data?.[0]?.id ?? null;
+
+  const detailQuery = useQuery({
+    queryKey: ["glossary", activeId],
+    enabled: Boolean(activeId),
+    queryFn: async () => {
+      const res = await api.api.glossaries[":id"].$get({
+        param: { id: activeId! },
+      });
+      if (!res.ok) throw new Error(await readApiError(res, "詳細の取得に失敗しました"));
+      return (await res.json()).glossary;
+    },
+  });
+
+  const createMutation = useMutation({
+    mutationFn: async () => {
+      const res = await api.api.glossaries.$post({
+        json: { name: newName.trim(), domain: newDomain, description: "" },
+      });
+      if (!res.ok) throw new Error(await readApiError(res, "作成に失敗しました"));
+      return (await res.json()).glossary;
+    },
+    onSuccess: (created) => {
+      setNewName("");
+      setSelectedId(created.id);
+      setError(null);
+      void queryClient.invalidateQueries({ queryKey: ["glossaries"] });
+    },
+    onError: (err) => setError((err as Error).message),
+  });
+
+  const presetMutation = useMutation({
+    mutationFn: async (preset: "stem_ai" | "medical_clinical") => {
+      const res = await api.api.glossaries.presets.$post({ json: { preset } });
+      if (!res.ok) throw new Error(await readApiError(res, "テンプレート作成に失敗しました"));
+      return (await res.json()).glossary;
+    },
+    onSuccess: (created) => {
+      setSelectedId(created.id);
+      setError(null);
+      void queryClient.invalidateQueries({ queryKey: ["glossaries"] });
+    },
+    onError: (err) => setError((err as Error).message),
+  });
+
+  const addEntryMutation = useMutation({
+    mutationFn: async () => {
+      if (!activeId) return;
+      const res = await api.api.glossaries[":id"].entries.$post({
+        param: { id: activeId },
+        json: {
+          sourceTerm: sourceTerm.trim(),
+          targetTerm: targetTerm.trim(),
+          note: note.trim(),
+        },
+      });
+      if (!res.ok) throw new Error(await readApiError(res, "用語の追加に失敗しました"));
+    },
+    onSuccess: () => {
+      setSourceTerm("");
+      setTargetTerm("");
+      setNote("");
+      setError(null);
+      void queryClient.invalidateQueries({ queryKey: ["glossary", activeId] });
+      void queryClient.invalidateQueries({ queryKey: ["glossaries"] });
+    },
+    onError: (err) => setError((err as Error).message),
+  });
+
+  const deleteEntryMutation = useMutation({
+    mutationFn: async (entryId: string) => {
+      if (!activeId) return;
+      const res = await api.api.glossaries[":id"].entries[":entryId"].$delete({
+        param: { id: activeId, entryId },
+      });
+      if (!res.ok) throw new Error(await readApiError(res, "削除に失敗しました"));
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["glossary", activeId] });
+      void queryClient.invalidateQueries({ queryKey: ["glossaries"] });
+    },
+  });
+
+  const deleteGlossaryMutation = useMutation({
+    mutationFn: async (id: string) => {
+      const res = await api.api.glossaries[":id"].$delete({ param: { id } });
+      if (!res.ok) throw new Error(await readApiError(res, "用語集の削除に失敗しました"));
+    },
+    onSuccess: () => {
+      setSelectedId(null);
+      void queryClient.invalidateQueries({ queryKey: ["glossaries"] });
+    },
+  });
+
+  function handleCreateGlossary(ev: FormEvent) {
+    ev.preventDefault();
+    if (!newName.trim()) return;
+    createMutation.mutate();
+  }
+
+  function handleAddEntry(ev: FormEvent) {
+    ev.preventDefault();
+    if (!sourceTerm.trim() || !targetTerm.trim()) return;
+    addEntryMutation.mutate();
+  }
+
+  const glossaries = listQuery.data ?? [];
+  const activeDetail = detailQuery.data;
+
+  return (
+    <main className="workspace-container">
+      <div className="page-header">
+        <div>
+          <h1>専門用語集（Glossary）</h1>
+          <p className="page-subtitle">
+            登録した対訳ペアは PLaMo 3 Translate の glossary 機能で訳語統一に適用されます。
+          </p>
+        </div>
+        <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => presetMutation.mutate("stem_ai")}
+            disabled={presetMutation.isPending}
+          >
+            ＋ 理工系・AI スターター
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => presetMutation.mutate("medical_clinical")}
+            disabled={presetMutation.isPending}
+          >
+            ＋ 医療・臨床研究スターター
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="error-banner" style={{ marginBottom: "1rem" }}>
+          {error}
+        </div>
+      )}
+
+      <div className="glossary-layout">
+        <aside className="glossary-sidebar">
+          <form onSubmit={handleCreateGlossary} style={{ display: "grid", gap: "0.5rem" }}>
+            <input
+              className="input"
+              placeholder="新しい用語集名"
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+            />
+            <div style={{ display: "flex", gap: "0.45rem" }}>
+              <select
+                className="select"
+                value={newDomain}
+                onChange={(e) => setNewDomain(e.target.value as GlossaryDomain)}
+              >
+                <option value="stem">理工系</option>
+                <option value="medical">医療系</option>
+                <option value="general">一般</option>
+              </select>
+              <button
+                type="submit"
+                className="btn btn-primary btn-sm"
+                disabled={!newName.trim() || createMutation.isPending}
+              >
+                作成
+              </button>
+            </div>
+          </form>
+
+          <hr style={{ border: 0, borderTop: "1px solid var(--border-subtle)", margin: "0.15rem 0" }} />
+
+          {glossaries.length === 0 ? (
+            <p className="page-subtitle" style={{ margin: 0 }}>
+              用語集がありません。上のスターターボタンから即座に追加できます。
+            </p>
+          ) : (
+            <div style={{ display: "grid", gap: "0.25rem" }}>
+              {glossaries.map((g) => (
+                <button
+                  key={g.id}
+                  type="button"
+                  className={`glossary-item ${g.id === activeId ? "active" : ""}`}
+                  onClick={() => setSelectedId(g.id)}
+                >
+                  <strong>{g.name}</strong>
+                  <span>
+                    {DOMAIN_LABEL[g.domain]} · {g.entryCount} 語
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </aside>
+
+        <section className="glossary-detail">
+          {!activeDetail ? (
+            <div className="empty-state" style={{ border: 0, padding: "2.5rem 1rem" }}>
+              <h3>用語集を選択してください</h3>
+              <p>左の一覧から選択するか、新規用語集を作成できます。</p>
+            </div>
+          ) : (
+            <>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "1rem" }}>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: "1.2rem" }}>{activeDetail.name}</h2>
+                  <p className="page-subtitle" style={{ marginTop: "0.25rem" }}>
+                    {DOMAIN_LABEL[activeDetail.domain]} · {activeDetail.entryCount} 語登録
+                    {activeDetail.description ? ` — ${activeDetail.description}` : ""}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  onClick={() => {
+                    if (window.confirm(`「${activeDetail.name}」を削除しますか？`)) {
+                      deleteGlossaryMutation.mutate(activeDetail.id);
+                    }
+                  }}
+                >
+                  用語集を削除
+                </button>
+              </div>
+
+              <form className="entry-form" onSubmit={handleAddEntry}>
+                <input
+                  className="input"
+                  placeholder="英語の原語（例: ablation study）"
+                  value={sourceTerm}
+                  onChange={(e) => setSourceTerm(e.target.value)}
+                  required
+                />
+                <input
+                  className="input"
+                  placeholder="日本語の訳語（例: アブレーション実験）"
+                  value={targetTerm}
+                  onChange={(e) => setTargetTerm(e.target.value)}
+                  required
+                />
+                <input
+                  className="input"
+                  placeholder="メモ（任意）"
+                  value={note}
+                  onChange={(e) => setNote(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="btn btn-primary btn-sm"
+                  disabled={addEntryMutation.isPending}
+                >
+                  追加
+                </button>
+              </form>
+
+              {activeDetail.entries.length === 0 ? (
+                <p className="page-subtitle">まだ用語が登録されていません。</p>
+              ) : (
+                <table className="entry-table">
+                  <thead>
+                    <tr>
+                      <th>原語（EN）</th>
+                      <th>指定訳語（JA）</th>
+                      <th>メモ</th>
+                      <th style={{ width: "80px" }}></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {activeDetail.entries.map((entry) => (
+                      <tr key={entry.id}>
+                        <td style={{ fontFamily: "var(--font-serif)" }}>{entry.sourceTerm}</td>
+                        <td>{entry.targetTerm}</td>
+                        <td style={{ color: "var(--ink-muted)" }}>{entry.note || "—"}</td>
+                        <td style={{ textAlign: "right" }}>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => deleteEntryMutation.mutate(entry.id)}
+                          >
+                            削除
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </>
+          )}
+        </section>
+      </div>
+    </main>
+  );
+}
