@@ -1,0 +1,17 @@
+{
+  "name": "en-paper2jp",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@12.21.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev:api": "pnpm --filter @en-paper2jp/api dev",
+    "dev:web": "pnpm --filter @en-paper2jp/web dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm --filter @en-paper2jp/schema build && pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "db:migrate": "pnpm --filter @en-paper2jp/api db:migrate"
+  }
+}
