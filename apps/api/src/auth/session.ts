@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
-import { eq, and, gt } from "drizzle-orm";
+import { and, eq, gt, lt } from "drizzle-orm";
 import type { Context } from "hono";
-import { getCookie, setCookie, deleteCookie } from "hono/cookie";
+import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import type { UserSummary } from "@en-paper2jp/schema";
 import type { Database } from "../db/index.js";
 import { sessions, users } from "../db/schema.js";
@@ -45,13 +45,26 @@ export function setSessionCookie(
   });
 }
 
-export async function destroySession(c: Context, db: Database): Promise<void> {
+export async function destroySession(
+  c: Context,
+  db: Database,
+  secure = false,
+): Promise<void> {
   const token = getCookie(c, SESSION_COOKIE_NAME);
   if (token) {
     const tokenHash = hashSessionToken(token);
     await db.delete(sessions).where(eq(sessions.tokenHash, tokenHash));
   }
-  deleteCookie(c, SESSION_COOKIE_NAME, { path: "/" });
+  deleteCookie(c, SESSION_COOKIE_NAME, {
+    path: "/",
+    httpOnly: true,
+    sameSite: "Lax",
+    secure,
+  });
+}
+
+export async function pruneExpiredSessions(db: Database): Promise<void> {
+  await db.delete(sessions).where(lt(sessions.expiresAt, new Date()));
 }
 
 export async function getUserFromSession(

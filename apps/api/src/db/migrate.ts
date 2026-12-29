@@ -12,8 +12,10 @@ export async function runMigrations(databaseUrl: string): Promise<string[]> {
   const client = new Client({ connectionString: databaseUrl });
   await client.connect();
   const applied: string[] = [];
+  const LOCK_ID = 84291042;
 
   try {
+    await client.query("SELECT pg_advisory_lock($1)", [LOCK_ID]);
     await client.query(`
       CREATE TABLE IF NOT EXISTS _migrations (
         name text PRIMARY KEY,
@@ -45,6 +47,7 @@ export async function runMigrations(databaseUrl: string): Promise<string[]> {
       }
     }
   } finally {
+    await client.query("SELECT pg_advisory_unlock($1)", [LOCK_ID]).catch(() => undefined);
     await client.end();
   }
 
