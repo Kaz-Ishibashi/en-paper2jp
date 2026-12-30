@@ -119,6 +119,7 @@ export const papers = pgTable(
     visibility: text("visibility").notNull().default("private"),
     partialReady: boolean("partial_ready").notNull().default(false),
     errorMessage: text("error_message"),
+    searchText: text("search_text").notNull().default(""),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -201,5 +202,32 @@ export const blockAnnotations = pgTable(
       table.blockId,
     ),
     index("idx_block_annotations_paper_user").on(table.paperId, table.userId),
+  ],
+);
+
+export const translationMemory = pgTable(
+  "translation_memory",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    paperId: uuid("paper_id")
+      .notNull()
+      .references(() => papers.id, { onDelete: "cascade" }),
+    unitHash: text("unit_hash").notNull(),
+    translationStyle: text("translation_style").notNull(),
+    glossaryHash: text("glossary_hash").notNull(),
+    modelName: text("model_name").notNull(),
+    sourceText: text("source_text").notNull(),
+    targetText: text("target_text").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("uq_translation_memory_lookup").on(
+      table.paperId,
+      table.unitHash,
+      table.translationStyle,
+      table.glossaryHash,
+      table.modelName,
+    ),
+    index("idx_translation_memory_paper").on(table.paperId),
   ],
 );

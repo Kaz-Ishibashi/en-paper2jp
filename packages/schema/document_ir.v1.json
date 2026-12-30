@@ -86,6 +86,7 @@
           "source_en": { "type": "string" },
           "target_ja": { "type": "string" },
           "latex": { "type": ["string", "null"] },
+          "image_path": { "type": ["string", "null"] },
           "skip_translation": { "type": "boolean" },
           "mentions": {
             "type": "array",
