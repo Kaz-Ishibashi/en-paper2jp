@@ -17,12 +17,16 @@ from paper2jp_worker.db import (
     ClaimedJob,
     JobCancelledError,
     JobHeartbeat,
+    build_paper_search_text,
     claim_next_job,
+    clear_translation_memory,
+    load_translation_memory,
     mark_job_completed,
     mark_job_failed,
     mark_partial_ready,
     paper_exists,
     recover_stuck_jobs,
+    save_translation_memory_batch,
     update_job_progress,
 )
 from paper2jp_worker.models import DocumentIR
@@ -143,7 +147,25 @@ def process_job(
             if not paper_exists(conn, job.paper_id):
                 raise JobCancelledError(f"Paper {job.paper_id} deleted during translation")
             _write_ir_atomic(ir_path, partial_doc)
-            mark_partial_ready(conn, job.paper_id, ir_key, partial_doc.metadata.page_count)
+            mark_partial_ready(
+                conn,
+                job.paper_id,
+                ir_key,
+                partial_doc.metadata.page_count,
+                search_text=build_paper_search_text(partial_doc),
+            )
+
+    def on_tm_save(entries: list[tuple[str, str, str, str]]) -> None:
+        if conn is None or translator is None:
+            return
+        with db_lock:
+            save_translation_memory_batch(
+                conn,
+                job.paper_id,
+                job.translation_style,
+                translator.model_name,
+                entries,
+            )
 
     # Progressive flushes overwrite the readable IR in place. Only allow them while the
     # paper has never completed a translation; otherwise a retranslation would replace
@@ -179,6 +201,7 @@ def process_job(
                     doc_ir.metadata.page_count,
                     title=None,
                     job_type="block",
+                    search_text=build_paper_search_text(doc_ir),
                 )
             logger.info(
                 "Completed block retranslation job=%s paper=%s block=%s",
@@ -187,6 +210,23 @@ def process_job(
                 job.target_block_id,
             )
             return
+
+        # Clear TM on force_reparse so stale block IDs/text are never reused.
+        initial_tm: dict[tuple[str, str], str] = {}
+        tm_save_cb = None
+        if conn is not None and translator is not None:
+            if job.force_reparse:
+                with db_lock:
+                    clear_translation_memory(conn, job.paper_id)
+            else:
+                with db_lock:
+                    initial_tm = load_translation_memory(
+                        conn,
+                        job.paper_id,
+                        job.translation_style,
+                        translator.model_name,
+                    )
+            tm_save_cb = on_tm_save
 
         # Reuse existing IR only when explicitly linked in DB, not force_reparse, and valid JSON.
         existing_ir: DocumentIR | None = None
@@ -214,6 +254,8 @@ def process_job(
                 progress_throttle_sec=settings.progress_throttle_sec,
                 progress_cb=on_progress,
                 partial_ir_cb=partial_cb,
+                translation_memory=initial_tm,
+                tm_save_cb=tm_save_cb,
             )
         else:
             doc_ir = run_paper_pipeline(
@@ -233,6 +275,8 @@ def process_job(
                 progress_throttle_sec=settings.progress_throttle_sec,
                 progress_cb=on_progress,
                 partial_ir_cb=partial_cb,
+                translation_memory=initial_tm,
+                tm_save_cb=tm_save_cb,
             )
 
         with db_lock:
@@ -247,6 +291,7 @@ def process_job(
                 doc_ir.metadata.page_count,
                 title=None,
                 job_type="full",
+                search_text=build_paper_search_text(doc_ir),
             )
         logger.info("Completed job=%s paper=%s", job.job_id, job.paper_id)
     except JobCancelledError:

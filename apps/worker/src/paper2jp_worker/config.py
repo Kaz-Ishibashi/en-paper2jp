@@ -13,6 +13,7 @@ class WorkerSettings(BaseSettings):
     parser_backend: Literal["docling", "lightweight"] = "docling"
     docling_device: Literal["auto", "cpu", "cuda"] = "auto"
     docling_do_ocr: bool = False
+    docling_auto_ocr: bool = True
     docling_formula_enrichment: bool = False
     docling_images_scale: float = 1.5
     docling_table_mode: Literal["fast", "accurate"] = "fast"
