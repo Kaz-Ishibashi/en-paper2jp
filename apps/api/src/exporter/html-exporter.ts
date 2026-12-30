@@ -188,13 +188,13 @@ function renderJaWithMentions(text: string, mentions: AssetMention[]): string {
   return rendered;
 }
 
-async function loadImageDataUri(
+async function loadAssetPathDataUri(
   storage: StorageAdapter,
   paperId: string,
-  asset: DocumentAsset,
+  imagePath: string | null | undefined,
 ): Promise<string | null> {
-  if (!asset.image_path) return null;
-  const baseName = asset.image_path.replace(/^\/+/, "");
+  if (!imagePath) return null;
+  const baseName = imagePath.replace(/^\/+/, "");
   if (!SAFE_ASSET_NAME_RE.test(baseName) || baseName.includes("..")) return null;
   const key = `papers/${paperId}/assets/${baseName}`;
   const exists = await storage.exists(key);
@@ -205,6 +205,14 @@ async function loadImageDataUri(
       ? "image/jpeg"
       : "image/png";
   return `data:${ext};base64,${buf.toString("base64")}`;
+}
+
+async function loadImageDataUri(
+  storage: StorageAdapter,
+  paperId: string,
+  asset: DocumentAsset,
+): Promise<string | null> {
+  return loadAssetPathDataUri(storage, paperId, asset.image_path);
 }
 
 function renderTableCellContent(en: string, ja: string): string {
@@ -295,6 +303,7 @@ function renderAssetHtml(
 function renderBlockHtml(
   block: DocumentBlock,
   annotation?: BlockAnnotation,
+  formulaImageUri?: string | null,
 ): string {
   const hlAttr =
     annotation && annotation.color !== "none"
@@ -329,10 +338,14 @@ function renderBlockHtml(
   }
 
   if (block.kind === "formula") {
-    const expr = block.latex ?? block.source_en;
+    const formulaBody = formulaImageUri
+      ? `<img class="formula-crop-img" src="${formulaImageUri}" alt="Formula p.${block.page}" />`
+      : block.latex
+        ? renderLatexToMathML(block.latex, true)
+        : `<pre class="formula-fallback"><code>${escapeHtml(block.source_en)}</code></pre>`;
     return `
       <div class="block block-formula" id="${escapeHtml(block.id)}" data-page="${block.page}"${hlAttr}>
-        ${renderLatexToMathML(expr, true)}
+        ${formulaBody}
         ${noteHtml}
       </div>
     `;
@@ -367,6 +380,15 @@ export async function exportPaperToStandaloneHtml(
   const imageUriMap = new Map<string, string | null>();
   for (const asset of doc.assets) {
     imageUriMap.set(asset.id, await loadImageDataUri(storage, doc.paper_id, asset));
+  }
+  const formulaImageMap = new Map<string, string | null>();
+  for (const block of doc.blocks) {
+    if (block.kind === "formula" && block.image_path) {
+      formulaImageMap.set(
+        block.id,
+        await loadAssetPathDataUri(storage, doc.paper_id, block.image_path),
+      );
+    }
   }
 
   const annotationByBlock = new Map<string, BlockAnnotation>();
@@ -420,7 +442,13 @@ export async function exportPaperToStandaloneHtml(
 
   const renderedBlocks: string[] = [];
   for (const block of bodyBlocks) {
-    renderedBlocks.push(renderBlockHtml(block, annotationByBlock.get(block.id)));
+    renderedBlocks.push(
+      renderBlockHtml(
+        block,
+        annotationByBlock.get(block.id),
+        formulaImageMap.get(block.id) ?? null,
+      ),
+    );
 
     for (const asset of anchoredAfter.get(block.id) ?? []) {
       const hint =
@@ -962,6 +990,22 @@ export async function exportPaperToStandaloneHtml(
       border-bottom-color: var(--border);
     }
     body.hide-annotations .block-note-card { display: none; }
+    body.filter-annotations .block:not([data-highlight]):not(:has(.block-note-card)) { display: none; }
+    .formula-crop-img { max-width: 100%; height: auto; display: block; margin: 0 auto; }
+    .formula-fallback { margin: 0; font-family: var(--font-mono); font-size: 0.86rem; overflow-x: auto; }
+    .toolbar-search {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+      font: inherit;
+      font-size: 0.78rem;
+      padding: 0.32rem 0.55rem;
+      border-radius: 7px;
+      width: 165px;
+    }
+    .toolbar-search-count { font-size: 0.74rem; color: var(--ink-muted); white-space: nowrap; }
+    .block.search-dim { opacity: 0.38; }
+    .block.search-hit { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
     @media (max-width: 920px) {
       .page-shell { grid-template-columns: 1fr; }
       .toc { position: static; max-height: none; }
@@ -997,7 +1041,9 @@ export async function exportPaperToStandaloneHtml(
         <button type="button" class="active" aria-pressed="true" data-set-figures="anchored">言及箇所付近</button>
         <button type="button" aria-pressed="false" data-set-figures="original">元の出現順</button>
       </div>
-      ${hasAnnotations ? '<button type="button" class="toggle-btn active" aria-pressed="true" data-toggle-annotations="true">メモ・ハイライト</button>' : ""}
+      <input type="search" class="toolbar-search" id="doc-search" placeholder="本文内を検索..." aria-label="本文内を検索" />
+      <span class="toolbar-search-count" id="doc-search-count"></span>
+      ${hasAnnotations ? '<button type="button" class="toggle-btn active" aria-pressed="true" data-toggle-annotations="true">メモ・ハイライト</button><button type="button" class="toggle-btn" aria-pressed="false" data-filter-annotations="true">注釈のみ</button>' : ""}
     </div>
   </header>
 
@@ -1076,6 +1122,68 @@ export async function exportPaperToStandaloneHtml(
           var hidden = document.body.classList.toggle('hide-annotations');
           notesBtn.classList.toggle('active', !hidden);
           notesBtn.setAttribute('aria-pressed', hidden ? 'false' : 'true');
+        });
+      }
+
+      var filterBtn = document.querySelector('[data-filter-annotations]');
+      if (filterBtn) {
+        filterBtn.addEventListener('click', function () {
+          var active = document.body.classList.toggle('filter-annotations');
+          filterBtn.classList.toggle('active', active);
+          filterBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
+      }
+
+      var searchInput = document.getElementById('doc-search');
+      var searchCount = document.getElementById('doc-search-count');
+      if (searchInput && searchCount) {
+        var allBlocks = Array.prototype.slice.call(document.querySelectorAll('main.paper .block'));
+        var matches = [];
+        var matchIdx = -1;
+        function applySearch() {
+          var q = (searchInput.value || '').trim().toLowerCase();
+          matches = [];
+          matchIdx = -1;
+          for (var i = 0; i < allBlocks.length; i++) {
+            var el = allBlocks[i];
+            el.classList.remove('search-hit');
+            if (!q) {
+              el.classList.remove('search-dim');
+              continue;
+            }
+            var txt = (el.textContent || '').toLowerCase();
+            if (txt.indexOf(q) !== -1) {
+              el.classList.remove('search-dim');
+              matches.push(el);
+            } else {
+              el.classList.add('search-dim');
+            }
+          }
+          if (!q) {
+            searchCount.textContent = '';
+            return;
+          }
+          if (matches.length === 0) {
+            searchCount.textContent = '0件';
+            return;
+          }
+          matchIdx = 0;
+          matches[0].classList.add('search-hit');
+          searchCount.textContent = '1/' + matches.length;
+        }
+        searchInput.addEventListener('input', applySearch);
+        searchInput.addEventListener('keydown', function (ev) {
+          if (ev.key === 'Enter' && matches.length > 0) {
+            ev.preventDefault();
+            matches[matchIdx].classList.remove('search-hit');
+            matchIdx = (matchIdx + (ev.shiftKey ? -1 : 1) + matches.length) % matches.length;
+            matches[matchIdx].classList.add('search-hit');
+            matches[matchIdx].scrollIntoView({ behavior: 'smooth', block: 'center' });
+            searchCount.textContent = (matchIdx + 1) + '/' + matches.length;
+          } else if (ev.key === 'Escape') {
+            searchInput.value = '';
+            applySearch();
+          }
         });
       }
 

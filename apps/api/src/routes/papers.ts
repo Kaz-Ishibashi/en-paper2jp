@@ -33,7 +33,9 @@ import {
   users,
   type GlossarySnapshotItem,
 } from "../db/schema.js";
+import { generateBibtex } from "../exporter/bibtex.js";
 import { exportPaperToStandaloneHtml } from "../exporter/html-exporter.js";
+import { exportPaperToMarkdown } from "../exporter/markdown-exporter.js";
 
 const PDF_MAGIC = Buffer.from("%PDF-", "ascii");
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -279,22 +281,97 @@ async function fetchQueuePositions(
   return map;
 }
 
+function escapeLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, "\\$&");
+}
+
+function buildSearchTextFromIr(doc: DocumentIR, maxChars = 120_000): string {
+  const parts: string[] = [
+    doc.metadata.title_en,
+    doc.metadata.title_ja,
+    doc.metadata.abstract_en,
+    doc.metadata.abstract_ja,
+  ];
+  for (const b of doc.blocks) {
+    if (b.kind === "reference") continue;
+    if (b.source_en) parts.push(b.source_en);
+    if (b.target_ja && b.target_ja !== b.source_en) parts.push(b.target_ja);
+  }
+  for (const a of doc.assets) {
+    if (a.caption_en) parts.push(a.caption_en);
+    if (a.caption_ja && a.caption_ja !== a.caption_en) parts.push(a.caption_ja);
+  }
+  return parts.join(" ").replace(/\s+/g, " ").trim().slice(0, maxChars);
+}
+
 export const paperRoutes = new Hono<AppBindings>()
   .use("*", requireAuth)
   .get("/", async (c) => {
     const db = c.get("db");
     const user = c.get("user");
-    const q = (c.req.query("q") ?? "").trim().toLowerCase();
+    const qRaw = (c.req.query("q") ?? "").trim();
     const tagFilter = (c.req.query("tag") ?? "").trim().toLowerCase();
     const favoriteOnly = c.req.query("favorite") === "true";
     const scope = c.req.query("scope") ?? "mine";
 
-    const scopeCond =
-      scope === "lab"
-        ? eq(papers.visibility, "lab")
-        : scope === "all"
-          ? or(eq(papers.userId, user.id), eq(papers.visibility, "lab"))
-          : eq(papers.userId, user.id);
+    const parsedLimit = Number(c.req.query("limit") ?? "50");
+    const limit = Number.isFinite(parsedLimit)
+      ? Math.min(100, Math.max(1, Math.floor(parsedLimit)))
+      : 50;
+    const parsedOffset = Number(c.req.query("offset") ?? "0");
+    const offset = Number.isFinite(parsedOffset) ? Math.max(0, Math.floor(parsedOffset)) : 0;
+
+    const conditions = [];
+    if (scope === "lab") {
+      conditions.push(eq(papers.visibility, "lab"));
+    } else if (scope === "all") {
+      conditions.push(or(eq(papers.userId, user.id), eq(papers.visibility, "lab")));
+    } else {
+      conditions.push(eq(papers.userId, user.id));
+    }
+
+    // Favorites are owner-only on the papers table; never filter or leak another user's star.
+    if (favoriteOnly) {
+      conditions.push(and(eq(papers.userId, user.id), eq(papers.isFavorite, true)));
+    }
+    if (tagFilter) {
+      conditions.push(
+        sql`EXISTS (
+          SELECT 1 FROM paper_tags pt
+          WHERE pt.paper_id = ${papers.id} AND LOWER(pt.tag) = ${tagFilter}
+        )`,
+      );
+    }
+    if (qRaw) {
+      const likePat = `%${escapeLikePattern(qRaw)}%`;
+      conditions.push(
+        or(
+          sql`${papers.title} ILIKE ${likePat} ESCAPE '\\'`,
+          sql`${papers.originalFilename} ILIKE ${likePat} ESCAPE '\\'`,
+          sql`${papers.searchText} ILIKE ${likePat} ESCAPE '\\'`,
+          sql`EXISTS (
+            SELECT 1 FROM paper_tags pt
+            WHERE pt.paper_id = ${papers.id}
+              AND pt.tag ILIKE ${likePat} ESCAPE '\\'
+          )`,
+          // Never search another user's private annotations on lab-shared papers.
+          sql`EXISTS (
+            SELECT 1 FROM block_annotations ba
+            WHERE ba.paper_id = ${papers.id}
+              AND ba.user_id = ${user.id}
+              AND ba.note_md ILIKE ${likePat} ESCAPE '\\'
+          )`,
+        ),
+      );
+    }
+
+    const whereClause = and(...conditions);
+
+    const [countRow] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(papers)
+      .where(whereClause);
+    const total = Number(countRow?.count ?? 0);
 
     const paperRows = await db
       .select({
@@ -307,8 +384,10 @@ export const paperRoutes = new Hono<AppBindings>()
       .from(papers)
       .innerJoin(users, eq(papers.userId, users.id))
       .leftJoin(glossaries, eq(papers.glossaryId, glossaries.id))
-      .where(scopeCond)
-      .orderBy(desc(papers.createdAt));
+      .where(whereClause)
+      .orderBy(desc(papers.createdAt), desc(papers.id))
+      .limit(limit)
+      .offset(offset);
 
     const paperIds = paperRows.map((r) => r.paper.id);
     const ownedPaperIds = paperRows
@@ -331,23 +410,10 @@ export const paperRoutes = new Hono<AppBindings>()
     const latestJobByPaper = await fetchLatestJobsByPaper(db, ownedPaperIds);
     const queuePositions = await fetchQueuePositions(db, Array.from(latestJobByPaper.values()));
 
-    const result: PaperSummary[] = [];
-    for (const row of paperRows) {
+    const result: PaperSummary[] = paperRows.map((row) => {
       const { paper, ownerName } = row;
       const isOwner = paper.userId === user.id;
       const tags = (tagsByPaper.get(paper.id) ?? []).sort();
-      // Favorites are owner-only on the papers table; never filter or leak another user's star.
-      if (favoriteOnly && (!isOwner || !paper.isFavorite)) continue;
-      if (tagFilter && !tags.some((t) => t.toLowerCase() === tagFilter)) continue;
-      if (
-        q &&
-        !paper.title.toLowerCase().includes(q) &&
-        !paper.originalFilename.toLowerCase().includes(q) &&
-        !tags.some((t) => t.toLowerCase().includes(q))
-      ) {
-        continue;
-      }
-
       const maskedGlossary = maskGlossaryForRequester(
         paper.glossaryId,
         row.glossaryName,
@@ -356,7 +422,7 @@ export const paperRoutes = new Hono<AppBindings>()
         user.id,
       );
       const job = isOwner ? (latestJobByPaper.get(paper.id) ?? null) : null;
-      result.push({
+      return {
         id: paper.id,
         title: paper.title,
         originalFilename: paper.originalFilename,
@@ -376,10 +442,16 @@ export const paperRoutes = new Hono<AppBindings>()
         latestJob: job ? toJobSummary(job, queuePositions.get(job.id) ?? null) : null,
         createdAt: paper.createdAt.toISOString(),
         updatedAt: paper.updatedAt.toISOString(),
-      });
-    }
+      };
+    });
 
-    return c.json({ papers: result });
+    return c.json({
+      papers: result,
+      total,
+      limit,
+      offset,
+      hasMore: offset + result.length < total,
+    });
   })
   .post("/", async (c) => {
     const db = c.get("db");
@@ -472,6 +544,7 @@ export const paperRoutes = new Hono<AppBindings>()
     // SHA-256 reuse: skip Docling parsing (or reuse translation immediately) when identical PDF exists.
     let reusedIrKey: string | null = null;
     let reusedPageCount = 0;
+    let reusedSearchText = "";
     let instantReady = false;
     try {
       const donorRows = await db
@@ -540,6 +613,9 @@ export const paperRoutes = new Hono<AppBindings>()
           );
           reusedIrKey = targetIrKey;
           reusedPageCount = donor.pageCount || donorParsed.data.metadata.page_count;
+          reusedSearchText = exactDonor
+            ? donor.searchText || buildSearchTextFromIr(clonedIr)
+            : buildSearchTextFromIr(clonedIr);
           instantReady = Boolean(exactDonor);
         }
       }
@@ -548,6 +624,7 @@ export const paperRoutes = new Hono<AppBindings>()
       await storage.deletePrefix(`papers/${paperId}/assets`).catch(() => undefined);
       reusedIrKey = null;
       reusedPageCount = 0;
+      reusedSearchText = "";
       instantReady = false;
     }
 
@@ -576,6 +653,7 @@ export const paperRoutes = new Hono<AppBindings>()
             translationStyle,
             glossaryId,
             visibility: "private",
+            searchText: reusedSearchText,
           })
           .returning();
 
@@ -1410,4 +1488,113 @@ export const paperRoutes = new Hono<AppBindings>()
         "X-Content-Type-Options": "nosniff",
       },
     });
+  })
+  .get("/:id/export.md", async (c) => {
+    const db = c.get("db");
+    const storage = c.get("storage");
+    const user = c.get("user");
+    const id = c.req.param("id");
+    if (!UUID_RE.test(id)) {
+      return c.json({ error: "論文が見つかりません" }, 404);
+    }
+
+    const access = await fetchAccessiblePaper(db, id, user.id);
+    if (!access) {
+      return c.json({ error: "論文が見つかりません" }, 404);
+    }
+    if (!access.paper.irStorageKey || access.paper.status !== "ready") {
+      return c.json({ error: "翻訳完了後にMarkdownを出力できます" }, 409);
+    }
+
+    const mode: "full" | "notes" = c.req.query("mode") === "notes" ? "notes" : "full";
+    const includeNotes = mode === "notes" ? true : c.req.query("includeNotes") !== "false";
+    const download = c.req.query("download") === "true";
+
+    const [annotationRows, tagRows] = await Promise.all([
+      includeNotes
+        ? db
+            .select()
+            .from(blockAnnotations)
+            .where(
+              and(
+                eq(blockAnnotations.paperId, id),
+                eq(blockAnnotations.userId, user.id),
+              ),
+            )
+        : Promise.resolve([]),
+      db
+        .select({ tag: paperTags.tag })
+        .from(paperTags)
+        .where(eq(paperTags.paperId, id)),
+    ]);
+
+    let raw: Buffer;
+    try {
+      raw = await storage.getBuffer(access.paper.irStorageKey);
+    } catch {
+      return c.json({ error: "翻訳データファイルが見つかりません" }, 404);
+    }
+    let doc: DocumentIR;
+    try {
+      doc = DocumentIRSchema.parse(JSON.parse(raw.toString("utf-8")));
+    } catch {
+      return c.json({ error: "保存されたDocument IRのスキーマ検証に失敗しました" }, 500);
+    }
+
+    const markdown = exportPaperToMarkdown(doc, {
+      mode,
+      annotations: annotationRows.map(toAnnotationDto),
+      tags: tagRows.map((t) => t.tag).sort(),
+      originalFilename: access.paper.originalFilename,
+      includeNotes,
+    });
+    const baseFilename = sanitizeDownloadFilename(doc.metadata.title_en || access.paper.title)
+      .replace(/\.bilingual\.html$/i, "");
+    const suffix = mode === "notes" ? ".notes.md" : ".bilingual.md";
+    const disposition = download ? "attachment" : "inline";
+
+    return new Response(markdown, {
+      headers: {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Content-Disposition": `${disposition}; filename="${baseFilename}${suffix}"`,
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  })
+  .get("/:id/bibtex", async (c) => {
+    const db = c.get("db");
+    const storage = c.get("storage");
+    const user = c.get("user");
+    const id = c.req.param("id");
+    if (!UUID_RE.test(id)) {
+      return c.json({ error: "論文が見つかりません" }, 404);
+    }
+
+    const access = await fetchAccessiblePaper(db, id, user.id);
+    if (!access) {
+      return c.json({ error: "論文が見つかりません" }, 404);
+    }
+    if (
+      !access.paper.irStorageKey ||
+      (access.paper.status !== "ready" && !access.paper.partialReady)
+    ) {
+      return c.json({ error: "解析データ準備後にBibTeXを生成できます" }, 409);
+    }
+
+    let raw: Buffer;
+    try {
+      raw = await storage.getBuffer(access.paper.irStorageKey);
+    } catch {
+      return c.json({ error: "翻訳データファイルが見つかりません" }, 404);
+    }
+    let doc: DocumentIR;
+    try {
+      doc = DocumentIRSchema.parse(JSON.parse(raw.toString("utf-8")));
+    } catch {
+      return c.json({ error: "保存されたDocument IRのスキーマ検証に失敗しました" }, 500);
+    }
+
+    const fallbackYear = access.paper.createdAt.getUTCFullYear();
+    return c.json(generateBibtex(doc, fallbackYear));
   });
