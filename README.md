@@ -159,9 +159,14 @@ Research Square 形式の 25 ページ STEM+医療系プレプリント PDF で�
 - [x] 研究室運用ガード（`LAB_INVITE_CODE`・`ALLOWED_EMAIL_DOMAINS`・パスワード変更モーダル・`pnpm reset-password` CLI・キュー待ち順位表示）
 - [x] 論文タイトル/タグ編集モーダル & 複数PDF一括アップロード
 
-### Phase 3B以降: 今後の拡張（予定）
-- [ ] 数式領域 PNG クロップフォールバック & スキャンPDF自動OCR判定
-- [ ] リーダー内検索・注釈フィルタ & ライブラリ全文検索・ページネーション
-- [ ] Markdown（Obsidian/Notion）出力・BibTeX コピー・用語集 CSV 入出力 & リーダー即登録
-- [ ] 翻訳メモリ永続化・中断レジューム & arXiv HTML 直接取り込み
+### Phase 3B: 研究ワークフロー強化・中断レジューム（実装済み）
+- [x] 数式領域 PNG クロップフォールバック & `pypdf` によるスキャンPDF自動OCR判定（`DOCLING_AUTO_OCR`）
+- [x] リーダー内キーワード検索（`/` ショートカット）& 注釈のみフィルタ（オフラインHTML対応）
+- [x] ライブラリ全文検索（`pg_trgm`、本文・要旨・タグ・自分専用メモのみ）& ページネーション
+- [x] Markdown（対訳全文 / ハイライト・メモ抜粋）出力・コピー & BibTeX コピー（`GET /export.md`・`GET /bibtex`）
+- [x] 用語集 CSV/TSV 一括インポート（上書き更新）・エクスポート & リーダーからの即登録→再翻訳
+- [x] 翻訳メモリ永続化・中断レジューム（`translation_memory`、関連用語集ハッシュによる差分無効化）
+
+### Phase 4以降: 今後の拡張（予定）
+- [ ] arXiv HTML 直接取り込み
 - [ ] Google / GitHub OAuth ログイン対応 & GPU 実機（`vLLM` + `PLaMo 3 Translate`）ベンチマーク
