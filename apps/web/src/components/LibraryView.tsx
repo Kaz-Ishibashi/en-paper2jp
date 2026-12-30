@@ -45,6 +45,9 @@ export function LibraryView({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [knownTags, setKnownTags] = useState<string[]>([]);
 
+  const PAGE_SIZE = 20;
+  const currentPage = Math.max(1, route.page ?? 1);
+
   useEffect(() => {
     setSearchInput(route.q);
   }, [route.q]);
@@ -53,13 +56,13 @@ export function LibraryView({
   useEffect(() => {
     if (searchInput === route.q) return;
     const timer = window.setTimeout(() => {
-      onUpdateRoute({ ...route, q: searchInput }, true);
+      onUpdateRoute({ ...route, q: searchInput, page: 1 }, true);
     }, 250);
     return () => window.clearTimeout(timer);
   }, [searchInput, route, onUpdateRoute]);
 
   const papersQuery = useQuery({
-    queryKey: ["papers", route.scope, route.q, route.tag, route.fav],
+    queryKey: ["papers", route.scope, route.q, route.tag, route.fav, currentPage],
     placeholderData: keepPreviousData,
     queryFn: async () => {
       const res = await api.api.papers.$get({
@@ -68,13 +71,15 @@ export function LibraryView({
           q: route.q.trim() || undefined,
           tag: route.tag || undefined,
           favorite: route.scope !== "lab" && route.fav ? "true" : undefined,
+          limit: String(PAGE_SIZE),
+          offset: String((currentPage - 1) * PAGE_SIZE),
         },
       });
       if (!res.ok) throw new Error(await readApiError(res, "論文一覧の取得に失敗しました"));
-      return (await res.json()).papers;
+      return await res.json();
     },
     refetchInterval: (query) => {
-      const list = query.state.data ?? [];
+      const list = query.state.data?.papers ?? [];
       const hasActive = list.some(
         (p) => p.status === "queued" || p.status === "parsing" || p.status === "translating",
       );
@@ -91,7 +96,9 @@ export function LibraryView({
     },
   });
 
-  const papers = papersQuery.data ?? [];
+  const papers = papersQuery.data?.papers ?? [];
+  const totalPapers = papersQuery.data?.total ?? papers.length;
+  const totalPages = Math.max(1, Math.ceil(totalPapers / PAGE_SIZE));
   const hasActiveJobs = papers.some(
     (p) => p.status === "queued" || p.status === "parsing" || p.status === "translating",
   );
@@ -192,6 +199,7 @@ export function LibraryView({
       ...route,
       scope: nextScope,
       fav: nextScope === "lab" ? false : route.fav,
+      page: 1,
     });
   }
 
@@ -201,7 +209,7 @@ export function LibraryView({
         <div>
           <h1>論文ライブラリ</h1>
           <p className="page-subtitle">
-            アップロードした英語論文はオンプレワーカーが順次解析・対訳化します（先頭セクションから閲覧可能）。
+            アップロードした英語論文はオンプレワーカーが順次解析・対訳化します（要旨完了後に先読み可能）。
           </p>
         </div>
         <button
@@ -249,7 +257,7 @@ export function LibraryView({
             className="input"
             type="search"
             aria-label="論文を検索"
-            placeholder="タイトル・ファイル名・タグで検索..."
+            placeholder="タイトル・本文・要旨・メモ・タグで全文検索..."
             value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)}
           />
@@ -259,10 +267,15 @@ export function LibraryView({
             type="button"
             className={`btn btn-sm ${route.fav ? "btn-primary" : ""}`}
             aria-pressed={route.fav}
-            onClick={() => onUpdateRoute({ ...route, fav: !route.fav })}
+            onClick={() => onUpdateRoute({ ...route, fav: !route.fav, page: 1 })}
           >
             {route.fav ? "★ お気に入りのみ" : "☆ お気に入りで絞る"}
           </button>
+        )}
+        {hasFilters && (
+          <span style={{ fontSize: "0.8rem", color: "var(--ink-muted)", whiteSpace: "nowrap" }}>
+            {totalPapers} 件ヒット
+          </span>
         )}
       </div>
 
@@ -272,7 +285,7 @@ export function LibraryView({
             type="button"
             className={`tag-pill ${route.tag === "" ? "active" : ""}`}
             aria-pressed={route.tag === ""}
-            onClick={() => onUpdateRoute({ ...route, tag: "" })}
+            onClick={() => onUpdateRoute({ ...route, tag: "", page: 1 })}
           >
             すべて
           </button>
@@ -282,7 +295,7 @@ export function LibraryView({
               type="button"
               className={`tag-pill ${route.tag === tag ? "active" : ""}`}
               aria-pressed={route.tag === tag}
-              onClick={() => onUpdateRoute({ ...route, tag: route.tag === tag ? "" : tag })}
+              onClick={() => onUpdateRoute({ ...route, tag: route.tag === tag ? "" : tag, page: 1 })}
             >
               #{tag}
             </button>
@@ -533,6 +546,32 @@ export function LibraryView({
         </div>
       )}
 
+      {totalPages > 1 && (
+        <nav className="pagination-bar" aria-label="ページネーション">
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={currentPage <= 1}
+            onClick={() => onUpdateRoute({ ...route, page: Math.max(1, currentPage - 1) })}
+          >
+            ← 前へ
+          </button>
+          <span className="pagination-status">
+            {currentPage} / {totalPages} ページ（全 {totalPapers} 件）
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={currentPage >= totalPages}
+            onClick={() =>
+              onUpdateRoute({ ...route, page: Math.min(totalPages, currentPage + 1) })
+            }
+          >
+            次へ →
+          </button>
+        </nav>
+      )}
+
       {uploadOpen && (
         <UploadModal
           open={uploadOpen}
@@ -540,7 +579,7 @@ export function LibraryView({
           onClose={() => setUploadOpen(false)}
           onUploaded={(summary: UploadBatchSummary) => {
             setSearchInput("");
-            onUpdateRoute({ kind: "library", scope: "mine", q: "", tag: "", fav: false });
+            onUpdateRoute({ kind: "library", scope: "mine", q: "", tag: "", fav: false, page: 1 });
             void queryClient.invalidateQueries({ queryKey: ["papers"] });
             void queryClient.invalidateQueries({ queryKey: ["papers-monitor"] });
             if (summary.count === 1) {

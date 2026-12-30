@@ -1,7 +1,7 @@
-import { useState, type FormEvent } from "react";
+import { useState, type ChangeEvent, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { GlossaryDomain, Visibility } from "@en-paper2jp/schema";
-import { api, readApiError } from "../api/client";
+import { api, downloadGlossaryFile, readApiError } from "../api/client";
 
 interface GlossaryViewProps {
   selectedId: string | null;
@@ -22,6 +22,9 @@ export function GlossaryView({ selectedId, onSelectGlossary }: GlossaryViewProps
   const [targetTerm, setTargetTerm] = useState("");
   const [note, setNote] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState("");
+  const [importSummary, setImportSummary] = useState<string | null>(null);
 
   const listQuery = useQuery({
     queryKey: ["glossaries"],
@@ -118,6 +121,30 @@ export function GlossaryView({ selectedId, onSelectGlossary }: GlossaryViewProps
     onError: (err) => setError((err as Error).message),
   });
 
+  const importMutation = useMutation({
+    mutationFn: async (glossaryId: string) => {
+      const res = await api.api.glossaries[":id"].import.$post({
+        param: { id: glossaryId },
+        json: { content: importText, format: "auto" },
+      });
+      if (!res.ok) throw new Error(await readApiError(res, "インポートに失敗しました"));
+      return { glossaryId, data: await res.json() };
+    },
+    onSuccess: ({ glossaryId, data }) => {
+      setError(null);
+      setImportSummary(
+        `新規 ${data.imported} 件 / 更新 ${data.updated} 件 / スキップ ${data.skipped.length} 件（合計 ${data.totalEntries} 件）`,
+      );
+      setImportText("");
+      void queryClient.invalidateQueries({ queryKey: ["glossary", glossaryId] });
+      void queryClient.invalidateQueries({ queryKey: ["glossaries"] });
+    },
+    onError: (err) => {
+      setImportSummary(null);
+      setError((err as Error).message);
+    },
+  });
+
   const deleteEntryMutation = useMutation({
     mutationFn: async (input: { glossaryId: string; entryId: string }) => {
       const res = await api.api.glossaries[":id"].entries[":entryId"].$delete({
@@ -158,6 +185,30 @@ export function GlossaryView({ selectedId, onSelectGlossary }: GlossaryViewProps
     ev.preventDefault();
     if (!activeId || !sourceTerm.trim() || !targetTerm.trim()) return;
     addEntryMutation.mutate(activeId);
+  }
+
+  async function handleExport(format: "csv" | "tsv") {
+    if (!activeId) return;
+    try {
+      setError(null);
+      await downloadGlossaryFile(activeId, format);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "エクスポートに失敗しました");
+    }
+  }
+
+  async function handleImportFile(ev: ChangeEvent<HTMLInputElement>) {
+    const file = ev.target.files?.[0];
+    ev.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      setImportText(text);
+      setImportSummary(null);
+      setError(null);
+    } catch {
+      setError("ファイルの読み込みに失敗しました");
+    }
   }
 
   const glossaries = listQuery.data ?? [];
@@ -243,7 +294,14 @@ export function GlossaryView({ selectedId, onSelectGlossary }: GlossaryViewProps
                   type="button"
                   className={`glossary-item ${g.id === activeId ? "active" : ""}`}
                   aria-current={g.id === activeId ? "true" : undefined}
-                  onClick={() => onSelectGlossary(g.id)}
+                  onClick={() => {
+                    if (g.id !== activeId) {
+                      setImportOpen(false);
+                      setImportSummary(null);
+                      setImportText("");
+                    }
+                    onSelectGlossary(g.id);
+                  }}
                 >
                   <strong>{g.name}</strong>
                   <span>
@@ -287,35 +345,117 @@ export function GlossaryView({ selectedId, onSelectGlossary }: GlossaryViewProps
                     {activeDetail.description ? ` — ${activeDetail.description}` : ""}
                   </p>
                 </div>
-                {activeDetail.isOwner && (
-                  <div style={{ display: "flex", gap: "0.45rem", flexWrap: "wrap" }}>
+                <div style={{ display: "flex", gap: "0.45rem", flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      void handleExport("csv");
+                    }}
+                  >
+                    CSV出力
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      void handleExport("tsv");
+                    }}
+                  >
+                    TSV出力
+                  </button>
+                  {activeDetail.isOwner && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          setImportOpen((curr) => !curr);
+                          setImportSummary(null);
+                        }}
+                      >
+                        CSV/TSVインポート
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={toggleVisibilityMutation.isPending}
+                        onClick={() =>
+                          toggleVisibilityMutation.mutate({
+                            id: activeDetail.id,
+                            visibility: activeDetail.visibility === "lab" ? "private" : "lab",
+                          })
+                        }
+                      >
+                        {activeDetail.visibility === "lab" ? "非公開にする" : "研究室に共有"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        onClick={() => {
+                          if (window.confirm(`「${activeDetail.name}」を削除しますか？`)) {
+                            deleteGlossaryMutation.mutate(activeDetail.id);
+                          }
+                        }}
+                      >
+                        用語集を削除
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {importSummary && (
+                <div className="success-banner" role="status" style={{ marginTop: "0.65rem" }}>
+                  {importSummary}
+                </div>
+              )}
+
+              {activeDetail.isOwner && importOpen && (
+                <div className="glossary-import-panel">
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+                    <strong style={{ fontSize: "0.84rem" }}>
+                      CSV / TSV 一括インポート（source, target, note 列・重複時は上書き更新）
+                    </strong>
+                    <label className="btn btn-sm" style={{ cursor: "pointer" }}>
+                      ファイル選択
+                      <input
+                        type="file"
+                        accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"
+                        style={{ display: "none" }}
+                        onChange={(e) => {
+                          void handleImportFile(e);
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <textarea
+                    className="textarea"
+                    rows={5}
+                    aria-label="CSVまたはTSVテキスト"
+                    placeholder={"source,target,note\nablation study,アブレーション実験,要素除去\nlatency,レイテンシ,"}
+                    value={importText}
+                    onChange={(e) => setImportText(e.target.value)}
+                  />
+                  <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.45rem" }}>
                     <button
                       type="button"
                       className="btn btn-sm"
-                      disabled={toggleVisibilityMutation.isPending}
-                      onClick={() =>
-                        toggleVisibilityMutation.mutate({
-                          id: activeDetail.id,
-                          visibility: activeDetail.visibility === "lab" ? "private" : "lab",
-                        })
-                      }
+                      onClick={() => setImportOpen(false)}
                     >
-                      {activeDetail.visibility === "lab" ? "非公開にする" : "研究室に共有"}
+                      閉じる
                     </button>
                     <button
                       type="button"
-                      className="btn btn-danger btn-sm"
-                      onClick={() => {
-                        if (window.confirm(`「${activeDetail.name}」を削除しますか？`)) {
-                          deleteGlossaryMutation.mutate(activeDetail.id);
-                        }
-                      }}
+                      className="btn btn-primary btn-sm"
+                      disabled={!importText.trim() || importMutation.isPending}
+                      onClick={() => importMutation.mutate(activeDetail.id)}
                     >
-                      用語集を削除
+                      {importMutation.isPending ? "インポート中..." : "インポート実行"}
                     </button>
                   </div>
-                )}
-              </div>
+                </div>
+              )}
 
               {activeDetail.isOwner ? (
                 <form className="entry-form" onSubmit={handleAddEntry}>
