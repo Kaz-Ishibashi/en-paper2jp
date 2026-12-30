@@ -1,7 +1,12 @@
+import crypto from "node:crypto";
 import { zValidator } from "@hono/zod-validator";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
-import { LoginInputSchema, RegisterInputSchema } from "@en-paper2jp/schema";
+import {
+  ChangePasswordInputSchema,
+  LoginInputSchema,
+  RegisterInputSchema,
+} from "@en-paper2jp/schema";
 import { hashPassword, verifyDummyPassword, verifyPassword } from "../auth/password.js";
 import {
   createSession,
@@ -10,8 +15,14 @@ import {
   pruneExpiredSessions,
   setSessionCookie,
 } from "../auth/session.js";
-import type { AppBindings } from "../auth/middleware.js";
-import { authIdentities, users } from "../db/schema.js";
+import { requireAuth, type AppBindings } from "../auth/middleware.js";
+import { authIdentities, sessions, users } from "../db/schema.js";
+
+function safeSecretEquals(provided: string, expected: string): boolean {
+  const a = crypto.createHash("sha256").update(provided, "utf8").digest();
+  const b = crypto.createHash("sha256").update(expected, "utf8").digest();
+  return crypto.timingSafeEqual(a, b);
+}
 
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_REQUESTS = 30;
@@ -61,6 +72,13 @@ function isPgUniqueViolation(err: unknown): boolean {
 }
 
 export const authRoutes = new Hono<AppBindings>()
+  .get("/config", (c) => {
+    const config = c.get("config");
+    return c.json({
+      inviteRequired: Boolean(config.labInviteCode),
+      allowedEmailDomains: config.allowedEmailDomains,
+    });
+  })
   .post("/register", zValidator("json", RegisterInputSchema), async (c) => {
     if (!checkAuthRateLimit(getClientKey(c.req.raw.headers))) {
       return c.json({ error: "試行回数が多すぎます。少し待ってから再試行してください" }, 429);
@@ -69,6 +87,20 @@ export const authRoutes = new Hono<AppBindings>()
     const config = c.get("config");
     const input = c.req.valid("json");
     const email = input.email.toLowerCase();
+
+    if (
+      config.labInviteCode &&
+      !safeSecretEquals(input.inviteCode ?? "", config.labInviteCode)
+    ) {
+      return c.json({ error: "招待コードが正しくありません" }, 403);
+    }
+    if (config.allowedEmailDomains.length > 0) {
+      const atIdx = email.lastIndexOf("@");
+      const domain = atIdx >= 0 ? email.slice(atIdx + 1) : "";
+      if (!config.allowedEmailDomains.includes(domain)) {
+        return c.json({ error: "許可されたメールドメインのみ登録できます" }, 403);
+      }
+    }
 
     const existing = await db
       .select({ id: users.id })
@@ -181,6 +213,54 @@ export const authRoutes = new Hono<AppBindings>()
       },
     });
   })
+  .post(
+    "/password",
+    requireAuth,
+    zValidator("json", ChangePasswordInputSchema),
+    async (c) => {
+      if (!checkAuthRateLimit(getClientKey(c.req.raw.headers))) {
+        return c.json({ error: "試行回数が多すぎます。少し待ってから再試行してください" }, 429);
+      }
+      const db = c.get("db");
+      const config = c.get("config");
+      const user = c.get("user");
+      const input = c.req.valid("json");
+
+      const idRows = await db
+        .select({ id: authIdentities.id, passwordHash: authIdentities.passwordHash })
+        .from(authIdentities)
+        .where(
+          and(eq(authIdentities.userId, user.id), eq(authIdentities.provider, "password")),
+        )
+        .limit(1);
+      const identity = idRows[0];
+      if (!identity || !identity.passwordHash) {
+        return c.json({ error: "パスワード認証情報が見つかりません" }, 404);
+      }
+
+      const valid = await verifyPassword(input.currentPassword, identity.passwordHash);
+      if (!valid) {
+        return c.json({ error: "現在のパスワードが正しくありません" }, 401);
+      }
+
+      const nextHash = await hashPassword(input.newPassword);
+      await db.transaction(async (tx) => {
+        await tx
+          .update(authIdentities)
+          .set({ passwordHash: nextHash })
+          .where(eq(authIdentities.id, identity.id));
+        await tx.delete(sessions).where(eq(sessions.userId, user.id));
+      });
+
+      const { token, expiresAt } = await createSession(
+        db,
+        user.id,
+        config.sessionTtlDays,
+      );
+      setSessionCookie(c, token, expiresAt, config.cookieSecure);
+      return c.json({ ok: true });
+    },
+  )
   .post("/logout", async (c) => {
     const config = c.get("config");
     await destroySession(c, c.get("db"), config.cookieSecure);

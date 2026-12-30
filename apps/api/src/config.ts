@@ -12,6 +12,8 @@ export interface AppConfig {
   storageDir: string;
   maxUploadBytes: number;
   sessionTtlDays: number;
+  labInviteCode: string;
+  allowedEmailDomains: string[];
 }
 
 export function loadConfig(): AppConfig {
@@ -22,6 +24,11 @@ export function loadConfig(): AppConfig {
   const cookieSecure = (process.env.COOKIE_SECURE ?? "false").toLowerCase() === "true";
   const storageDir = path.resolve(process.env.STORAGE_DIR ?? "./data/storage");
   const maxUploadMb = Number(process.env.MAX_UPLOAD_MB ?? "50");
+  const labInviteCode = (process.env.LAB_INVITE_CODE ?? "").trim();
+  const allowedEmailDomains = (process.env.ALLOWED_EMAIL_DOMAINS ?? "")
+    .split(",")
+    .map((d) => d.trim().toLowerCase().replace(/^@/, ""))
+    .filter(Boolean);
 
   return {
     databaseUrl,
@@ -31,5 +38,7 @@ export function loadConfig(): AppConfig {
     storageDir,
     maxUploadBytes: Math.max(1, maxUploadMb) * 1024 * 1024,
     sessionTtlDays: 14,
+    labInviteCode,
+    allowedEmailDomains,
   };
 }

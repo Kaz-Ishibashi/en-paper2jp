@@ -12,6 +12,7 @@
     "build": "pnpm -r build",
     "typecheck": "pnpm --filter @en-paper2jp/schema build && pnpm -r typecheck",
     "test": "pnpm -r test",
-    "db:migrate": "pnpm --filter @en-paper2jp/api db:migrate"
+    "db:migrate": "pnpm --filter @en-paper2jp/api db:migrate",
+    "reset-password": "pnpm --filter @en-paper2jp/api reset-password"
   }
 }

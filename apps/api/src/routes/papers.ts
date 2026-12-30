@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { zValidator } from "@hono/zod-validator";
-import { and, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import {
   DocumentIRSchema,
@@ -115,7 +115,7 @@ function normalizeTags(raw: string[] | string): string[] {
   return out;
 }
 
-function toJobSummary(job: JobRowLite): JobSummary {
+function toJobSummary(job: JobRowLite, queuePosition: number | null = null): JobSummary {
   return {
     id: job.id,
     paperId: job.paperId,
@@ -127,6 +127,7 @@ function toJobSummary(job: JobRowLite): JobSummary {
     stageMessage: job.stageMessage,
     attempts: job.attempts,
     errorMessage: job.errorMessage,
+    queuePosition,
     startedAt: job.startedAt ? job.startedAt.toISOString() : null,
     completedAt: job.completedAt ? job.completedAt.toISOString() : null,
     createdAt: job.createdAt.toISOString(),
@@ -259,6 +260,25 @@ async function fetchLatestJobsByPaper(
   return map;
 }
 
+async function fetchQueuePositions(
+  db: Database,
+  jobs: JobRowLite[],
+): Promise<Map<string, number>> {
+  const map = new Map<string, number>();
+  if (!jobs.some((j) => j.status === "queued")) {
+    return map;
+  }
+  const queuedRows = await db
+    .select({ id: translationJobs.id })
+    .from(translationJobs)
+    .where(eq(translationJobs.status, "queued"))
+    .orderBy(asc(translationJobs.createdAt), asc(translationJobs.id));
+  queuedRows.forEach((row, index) => {
+    map.set(row.id, index + 1);
+  });
+  return map;
+}
+
 export const paperRoutes = new Hono<AppBindings>()
   .use("*", requireAuth)
   .get("/", async (c) => {
@@ -309,6 +329,7 @@ export const paperRoutes = new Hono<AppBindings>()
     }
 
     const latestJobByPaper = await fetchLatestJobsByPaper(db, ownedPaperIds);
+    const queuePositions = await fetchQueuePositions(db, Array.from(latestJobByPaper.values()));
 
     const result: PaperSummary[] = [];
     for (const row of paperRows) {
@@ -352,7 +373,7 @@ export const paperRoutes = new Hono<AppBindings>()
         isOwner,
         errorMessage: isOwner ? paper.errorMessage : null,
         tags,
-        latestJob: job ? toJobSummary(job) : null,
+        latestJob: job ? toJobSummary(job, queuePositions.get(job.id) ?? null) : null,
         createdAt: paper.createdAt.toISOString(),
         updatedAt: paper.updatedAt.toISOString(),
       });
@@ -594,6 +615,11 @@ export const paperRoutes = new Hono<AppBindings>()
         return { paper, job };
       });
 
+      const createdQueuePos =
+        created.job.status === "queued"
+          ? (await fetchQueuePositions(db, [created.job])).get(created.job.id) ?? null
+          : null;
+
       return c.json(
         {
           paper: {
@@ -613,7 +639,7 @@ export const paperRoutes = new Hono<AppBindings>()
             isOwner: true,
             errorMessage: created.paper.errorMessage,
             tags,
-            latestJob: toJobSummary(created.job),
+            latestJob: toJobSummary(created.job, createdQueuePos),
             createdAt: created.paper.createdAt.toISOString(),
             updatedAt: created.paper.updatedAt.toISOString(),
           },
@@ -650,6 +676,9 @@ export const paperRoutes = new Hono<AppBindings>()
       ? await fetchLatestJobsByPaper(db, [id])
       : new Map<string, JobRowLite>();
     const job = latestJobMap.get(id) ?? null;
+    const queuePos = job
+      ? (await fetchQueuePositions(db, [job])).get(job.id) ?? null
+      : null;
 
     return c.json({
       paper: {
@@ -669,7 +698,7 @@ export const paperRoutes = new Hono<AppBindings>()
         isOwner: access.isOwner,
         errorMessage: access.isOwner ? access.paper.errorMessage : null,
         tags: tagRows.map((t) => t.tag).sort(),
-        latestJob: job ? toJobSummary(job) : null,
+        latestJob: job ? toJobSummary(job, queuePos) : null,
         createdAt: access.paper.createdAt.toISOString(),
         updatedAt: access.paper.updatedAt.toISOString(),
       },
@@ -800,6 +829,36 @@ export const paperRoutes = new Hono<AppBindings>()
       document: parsed.data,
       partial: access.paper.status !== "ready",
       status: access.paper.status as PaperStatus,
+    });
+  })
+  .get("/:id/pdf", async (c) => {
+    const db = c.get("db");
+    const storage = c.get("storage");
+    const user = c.get("user");
+    const id = c.req.param("id");
+
+    if (!UUID_RE.test(id)) {
+      return c.json({ error: "論文が見つかりません" }, 404);
+    }
+
+    const access = await fetchAccessiblePaper(db, id, user.id);
+    if (!access) {
+      return c.json({ error: "論文が見つかりません" }, 404);
+    }
+
+    const key = access.paper.pdfStorageKey;
+    if (!key || !(await storage.exists(key))) {
+      return c.json({ error: "元PDFファイルが見つかりません" }, 404);
+    }
+
+    const buf = await storage.getBuffer(key);
+    return new Response(new Uint8Array(buf), {
+      headers: {
+        "Content-Type": "application/pdf",
+        "Content-Disposition": "inline",
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+      },
     });
   })
   .get("/:id/assets/:filename", async (c) => {
@@ -1145,7 +1204,11 @@ export const paperRoutes = new Hono<AppBindings>()
         if (result.kind === "conflict") {
           return c.json({ error: "この論文は現在処理中です" }, 409);
         }
-        return c.json({ jobId: result.job.id, job: toJobSummary(result.job) }, 202);
+        const qPos =
+          result.job.status === "queued"
+            ? (await fetchQueuePositions(db, [result.job])).get(result.job.id) ?? null
+            : null;
+        return c.json({ jobId: result.job.id, job: toJobSummary(result.job, qPos) }, 202);
       } catch (err) {
         if (isPgUniqueViolation(err)) {
           return c.json({ error: "この論文は現在処理中です" }, 409);
@@ -1278,7 +1341,11 @@ export const paperRoutes = new Hono<AppBindings>()
         if (result.kind === "not_ready" || result.kind === "conflict") {
           return c.json({ error: "この論文は現在処理中です" }, 409);
         }
-        return c.json({ jobId: result.job.id, job: toJobSummary(result.job) }, 202);
+        const qPos =
+          result.job.status === "queued"
+            ? (await fetchQueuePositions(db, [result.job])).get(result.job.id) ?? null
+            : null;
+        return c.json({ jobId: result.job.id, job: toJobSummary(result.job, qPos) }, 202);
       } catch (err) {
         if (isPgUniqueViolation(err)) {
           return c.json({ error: "この論文は現在処理中です" }, 409);

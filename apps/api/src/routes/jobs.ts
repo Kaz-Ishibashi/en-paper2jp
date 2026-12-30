@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import type { JobType, PaperStatus } from "@en-paper2jp/schema";
 import { requireAuth, type AppBindings } from "../auth/middleware.js";
@@ -26,6 +26,17 @@ export const jobRoutes = new Hono<AppBindings>()
       return c.json({ error: "ジョブが見つかりません" }, 404);
     }
 
+    let queuePosition: number | null = null;
+    if (job.status === "queued") {
+      const queuedRows = await db
+        .select({ id: translationJobs.id })
+        .from(translationJobs)
+        .where(eq(translationJobs.status, "queued"))
+        .orderBy(asc(translationJobs.createdAt), asc(translationJobs.id));
+      const idx = queuedRows.findIndex((r) => r.id === job.id);
+      queuePosition = idx >= 0 ? idx + 1 : null;
+    }
+
     return c.json({
       job: {
         id: job.id,
@@ -38,6 +49,7 @@ export const jobRoutes = new Hono<AppBindings>()
         stageMessage: job.stageMessage,
         attempts: job.attempts,
         errorMessage: job.errorMessage,
+        queuePosition,
         startedAt: job.startedAt ? job.startedAt.toISOString() : null,
         completedAt: job.completedAt ? job.completedAt.toISOString() : null,
         createdAt: job.createdAt.toISOString(),
