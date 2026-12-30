@@ -4,11 +4,18 @@ import { uploadPaperPdf } from "../api/client";
 
 const MAX_PDF_BYTES = 50 * 1024 * 1024;
 
+export interface UploadBatchSummary {
+  count: number;
+  instantCount: number;
+  reusedCount: number;
+  firstPaperId: string;
+}
+
 interface UploadModalProps {
   open: boolean;
   glossaries: GlossarySummary[];
   onClose: () => void;
-  onUploaded: (info: { paperId: string; instantReady?: boolean; reused?: boolean }) => void;
+  onUploaded: (summary: UploadBatchSummary) => void;
 }
 
 export function UploadModal({
@@ -18,13 +25,14 @@ export function UploadModal({
   onUploaded,
 }: UploadModalProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const [file, setFile] = useState<File | null>(null);
+  const [files, setFiles] = useState<File[]>([]);
   const [title, setTitle] = useState("");
   const [style, setStyle] = useState<"plain" | "polite">("plain");
   const [glossaryId, setGlossaryId] = useState<string>("");
   const [tags, setTags] = useState("");
   const [dragging, setDragging] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [progressText, setProgressText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -43,58 +51,128 @@ export function UploadModal({
 
   if (!open) return null;
 
-  function pickFile(candidate: File | undefined) {
-    if (!candidate) return;
-    if (!candidate.name.toLowerCase().endsWith(".pdf")) {
-      setError("PDFファイル（.pdf）のみアップロードできます。");
-      return;
+  function addFiles(candidates: FileList | File[]) {
+    const incoming = Array.from(candidates);
+    if (incoming.length === 0) return;
+
+    const valid: File[] = [];
+    const rejected: string[] = [];
+    for (const candidate of incoming) {
+      if (!candidate.name.toLowerCase().endsWith(".pdf")) {
+        rejected.push(`${candidate.name}（.pdf以外は不可）`);
+        continue;
+      }
+      if (candidate.size === 0) {
+        rejected.push(`${candidate.name}（空ファイル）`);
+        continue;
+      }
+      if (candidate.size > MAX_PDF_BYTES) {
+        rejected.push(`${candidate.name}（50MB超過）`);
+        continue;
+      }
+      valid.push(candidate);
     }
-    if (candidate.size === 0) {
-      setError("空のファイルはアップロードできません。");
-      return;
+
+    setFiles((prev) => {
+      const seen = new Set(prev.map((f) => `${f.name}:${f.size}`));
+      const next = [...prev];
+      for (const f of valid) {
+        const key = `${f.name}:${f.size}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          next.push(f);
+        }
+      }
+      if (next.length === 1 && prev.length === 0 && !title.trim()) {
+        setTitle(next[0]!.name.replace(/\.pdf$/i, ""));
+      } else if (next.length > 1) {
+        setTitle("");
+      }
+      return next;
+    });
+
+    if (rejected.length > 0) {
+      setError(`除外されたファイル: ${rejected.join("、")}`);
+    } else {
+      setError(null);
     }
-    if (candidate.size > MAX_PDF_BYTES) {
-      setError("ファイルサイズが上限（50MB）を超えています。");
-      return;
-    }
-    setError(null);
-    setFile(candidate);
-    if (!title.trim()) {
-      setTitle(candidate.name.replace(/\.pdf$/i, ""));
-    }
+  }
+
+  function removeFile(target: File) {
+    setFiles((prev) => {
+      const next = prev.filter((f) => !(f.name === target.name && f.size === target.size));
+      if (next.length === 1) {
+        setTitle(next[0]!.name.replace(/\.pdf$/i, ""));
+      }
+      return next;
+    });
   }
 
   function handleDrop(ev: DragEvent<HTMLDivElement>) {
     ev.preventDefault();
     setDragging(false);
-    pickFile(ev.dataTransfer.files[0]);
+    addFiles(ev.dataTransfer.files);
   }
 
   async function handleSubmit(ev: FormEvent) {
     ev.preventDefault();
-    if (!file) {
+    if (files.length === 0) {
       setError("PDFファイルを選択してください。");
       return;
     }
     setError(null);
     setSubmitting(true);
+
+    const batch = [...files];
+    const validGlossaryId =
+      glossaryId && glossaries.some((g) => g.id === glossaryId) ? glossaryId : null;
+    let succeeded = 0;
+    let instantCount = 0;
+    let reusedCount = 0;
+    let firstPaperId = "";
+    const failedFiles: File[] = [];
+    const failedMessages: string[] = [];
+
     try {
-      const res = await uploadPaperPdf({
-        file,
-        title,
-        translationStyle: style,
-        glossaryId: glossaryId && glossaries.some((g) => g.id === glossaryId) ? glossaryId : null,
-        tags,
-      });
-      onUploaded({
-        paperId: res.paper.id,
-        instantReady: res.instantReady,
-        reused: res.reused,
-      });
-      onClose();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "アップロードに失敗しました");
+      for (let i = 0; i < batch.length; i++) {
+        const f = batch[i]!;
+        setProgressText(
+          batch.length > 1 ? `送信中 (${i + 1} / ${batch.length}): ${f.name}` : "送信中...",
+        );
+        try {
+          const res = await uploadPaperPdf({
+            file: f,
+            title: batch.length === 1 ? title : "",
+            translationStyle: style,
+            glossaryId: validGlossaryId,
+            tags,
+          });
+          succeeded += 1;
+          if (!firstPaperId) firstPaperId = res.paper.id;
+          if (res.instantReady) instantCount += 1;
+          else if (res.reused) reusedCount += 1;
+        } catch (err) {
+          failedFiles.push(f);
+          failedMessages.push(
+            `${f.name}: ${err instanceof Error ? err.message : "アップロード失敗"}`,
+          );
+        }
+      }
+
+      if (succeeded > 0) {
+        onUploaded({ count: succeeded, instantCount, reusedCount, firstPaperId });
+      }
+
+      if (failedFiles.length > 0) {
+        setFiles(failedFiles);
+        setError(
+          `${succeeded > 0 ? `${succeeded}件成功 / ` : ""}${failedFiles.length}件失敗 — ${failedMessages.join(" / ")}`,
+        );
+      } else {
+        onClose();
+      }
     } finally {
+      setProgressText(null);
       setSubmitting(false);
     }
   }
@@ -146,33 +224,65 @@ export function UploadModal({
             <input
               ref={inputRef}
               type="file"
+              multiple
               accept="application/pdf,.pdf"
               style={{ display: "none" }}
-              onChange={(e) => pickFile(e.target.files?.[0])}
+              onChange={(e) => {
+                if (e.target.files) addFiles(e.target.files);
+                e.target.value = "";
+              }}
             />
-            {file ? (
+            {files.length === 0 ? (
               <>
-                <strong>{file.name}</strong>
-                <span>{(file.size / 1024 / 1024).toFixed(2)} MB — クリックして変更</span>
+                <strong>PDFファイルをドロップ、またはクリックして選択（複数可）</strong>
+                <span>各ファイル最大 50MB · 同一PDFはSHA-256で自動再利用</span>
               </>
             ) : (
               <>
-                <strong>PDFファイルをドロップ、またはクリックして選択</strong>
-                <span>最大 50MB · 理工系・医療系の2段組み論文にも対応（同一PDFは自動再利用）</span>
+                <strong>{files.length} 件のPDFを選択中</strong>
+                <span>ドロップまたはクリックして追加選択できます</span>
               </>
             )}
           </div>
 
-          <label className="field">
-            <span className="field-label">表示タイトル（任意）</span>
-            <input
-              className="input"
-              type="text"
-              placeholder="未入力時はファイル名を使用"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-            />
-          </label>
+          {files.length > 0 && (
+            <ul className="upload-file-list" aria-label="選択中のPDF一覧">
+              {files.map((f) => (
+                <li key={`${f.name}:${f.size}`} className="upload-file-item">
+                  <span className="upload-file-name">{f.name}</span>
+                  <span className="upload-file-size">{(f.size / 1024 / 1024).toFixed(2)} MB</span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={submitting}
+                    aria-label={`${f.name} を削除`}
+                    onClick={() => removeFile(f)}
+                  >
+                    ×
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {files.length === 1 && (
+            <label className="field">
+              <span className="field-label">表示タイトル（任意）</span>
+              <input
+                className="input"
+                type="text"
+                placeholder="未入力時はファイル名を使用"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+              />
+            </label>
+          )}
+
+          {files.length >= 2 && (
+            <p className="page-subtitle" style={{ margin: 0, fontSize: "0.78rem" }}>
+              {files.length} 件のPDFを一括アップロードします（タイトルは各ファイル名、文体・用語集・タグは共通適用）。
+            </p>
+          )}
 
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
             <label className="field">
@@ -220,8 +330,12 @@ export function UploadModal({
             <button type="button" className="btn" onClick={onClose} disabled={submitting}>
               キャンセル
             </button>
-            <button type="submit" className="btn btn-primary" disabled={submitting || !file}>
-              {submitting ? "送信中..." : "キューに追加して翻訳開始"}
+            <button type="submit" className="btn btn-primary" disabled={submitting || files.length === 0}>
+              {progressText
+                ? progressText
+                : files.length > 1
+                  ? `${files.length} 件をキューに追加して翻訳開始`
+                  : "キューに追加して翻訳開始"}
             </button>
           </div>
         </form>

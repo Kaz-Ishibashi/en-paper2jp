@@ -89,9 +89,27 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
     blockId: string;
   } | null>(null);
   const [blockErrors, setBlockErrors] = useState<Record<string, string>>({});
+  const [pdfDrawerPage, setPdfDrawerPage] = useState<number | null>(null);
   const scrollRestoredRef = useRef(false);
 
   const { layout, langMode, figureMode, showToc, showAnnotations, includeNotesOnExport } = prefs;
+
+  useEffect(() => {
+    if (pdfDrawerPage === null) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (
+        ev.key === "Escape" &&
+        modalAsset === null &&
+        !retranslateOpen &&
+        editingNoteBlockId === null &&
+        retransBlockId === null
+      ) {
+        setPdfDrawerPage(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [pdfDrawerPage, modalAsset, retranslateOpen, editingNoteBlockId, retransBlockId]);
 
   function updatePref<K extends keyof ReaderPrefs>(key: K, value: ReaderPrefs[K]) {
     setPrefs((prev) => {
@@ -513,6 +531,15 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
             </button>
           )}
 
+          <button
+            type="button"
+            className="block-tool-btn"
+            title={`元PDFの p.${block.page} を確認`}
+            onClick={() => setPdfDrawerPage(block.page)}
+          >
+            p.{block.page}
+          </button>
+
           {isTargetBlockRunning && (
             <span className="block-tool-status">
               {blockJobQuery.data?.stageMessage || "再翻訳中..."}
@@ -832,13 +859,15 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
                     {isIndeterminate
                       ? isParsing
                         ? "構造解析中..."
-                        : "待機中"
+                        : job?.queuePosition
+                          ? `待機中（${job.queuePosition}番目）`
+                          : "待機中"
                       : `${job?.progressCurrent ?? 0} / ${job?.progressTotal ?? 0} (${pct}%)`}
                   </span>
                 </div>
               </div>
               <p style={{ margin: "0.75rem 0 0", fontSize: "0.88rem", color: "var(--ink-muted)" }}>
-                先頭セクションの翻訳が完了すると自動的にリーダーが開きます。
+                要旨の翻訳が完了すると自動的にリーダーが開きます。
               </p>
             </div>
           )}
@@ -875,9 +904,11 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
   const bodyBlocks = doc.blocks.filter((b) => b.kind !== "reference");
   const refBlocks = doc.blocks.filter((b) => b.kind === "reference");
   const tocSections = doc.sections.filter((s) => !s.is_references);
+  const pdfBaseUrl = `/api/papers/${encodeURIComponent(paperId)}/pdf`;
+  const maxPdfPage = Math.max(1, doc.metadata.page_count || 1);
 
   return (
-    <div className="reader-shell">
+    <div className={`reader-shell ${pdfDrawerPage !== null ? "pdf-drawer-open" : ""}`}>
       <header className="reader-toolbar">
         <div className="reader-toolbar-inner">
           <div className="reader-toolbar-left">
@@ -973,6 +1004,15 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
               メモ表示
             </button>
 
+            <button
+              type="button"
+              className={`toggle-pill ${pdfDrawerPage !== null ? "active" : ""}`}
+              aria-pressed={pdfDrawerPage !== null}
+              onClick={() => setPdfDrawerPage((curr) => (curr === null ? 1 : null))}
+            >
+              元PDF
+            </button>
+
             {!isPartial && (
               <div className="reader-export-inline">
                 <button
@@ -1038,7 +1078,7 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
         <main className="reader-main">
           {isPartial && (
             <div className="progressive-banner" role="status" aria-live="polite">
-              先頭セクションから閲覧可能です。残りのセクション・図表をバックグラウンドで並列翻訳中（自動更新）...
+              要旨・導入から先行閲覧中です。残りのセクション・図表をバックグラウンドで並列翻訳中（自動更新）...
             </div>
           )}
 
@@ -1148,6 +1188,59 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
           )}
         </main>
       </div>
+
+      {pdfDrawerPage !== null && (
+        <aside className="pdf-drawer-shell" aria-label="原文PDFプレビュー">
+          <div className="pdf-drawer-header">
+            <span className="pdf-drawer-title">
+              原文PDF · p.{pdfDrawerPage} / {maxPdfPage}
+            </span>
+            <div className="pdf-drawer-actions">
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-label="前のページ"
+                disabled={pdfDrawerPage <= 1}
+                onClick={() => setPdfDrawerPage((p) => (p === null ? 1 : Math.max(1, p - 1)))}
+              >
+                &lt;
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-label="次のページ"
+                disabled={pdfDrawerPage >= maxPdfPage}
+                onClick={() =>
+                  setPdfDrawerPage((p) => (p === null ? 1 : Math.min(maxPdfPage, p + 1)))
+                }
+              >
+                &gt;
+              </button>
+              <a
+                className="btn btn-sm"
+                href={`${pdfBaseUrl}#page=${pdfDrawerPage}`}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                別タブで開く
+              </a>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setPdfDrawerPage(null)}
+              >
+                閉じる
+              </button>
+            </div>
+          </div>
+          <iframe
+            key={pdfDrawerPage}
+            src={`${pdfBaseUrl}#page=${pdfDrawerPage}`}
+            title="原文PDF"
+            className="pdf-drawer-iframe"
+          />
+        </aside>
+      )}
 
       <FigureModal
         paperId={paperId}
