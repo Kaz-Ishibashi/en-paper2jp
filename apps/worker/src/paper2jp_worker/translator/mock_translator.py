@@ -43,6 +43,29 @@ class MockTranslator:
         if not stripped:
             return ""
 
+        seg_full_re = re.compile(r'^\s*(?:<div\s+data-seg="\d+">[\s\S]*?</div>\s*)+$')
+        seg_item_re = re.compile(r'<div\s+data-seg="(\d+)">([\s\S]*?)</div>')
+        if seg_full_re.match(stripped):
+            out_segs: list[str] = []
+            for m in seg_item_re.finditer(stripped):
+                seg_idx, inner = m.group(1), m.group(2)
+                inner_ja = self._translate_single(inner, style=style, glossary=glossary)
+                out_segs.append(f'<div data-seg="{seg_idx}">{inner_ja}</div>')
+            return "\n".join(out_segs)
+
+        return self._translate_single(stripped, style=style, glossary=glossary)
+
+    def _translate_single(
+        self,
+        text: str,
+        *,
+        style: TranslationStyle,
+        glossary: list[GlossaryTerm] | None = None,
+    ) -> str:
+        stripped = text.strip()
+        if not stripped:
+            return ""
+
         # Translate common short headings/table labels cleanly
         heading_match = re.match(r"^(\d+(?:\.\d+)*\.?\s*)(.+)$", stripped)
         if heading_match and heading_match.group(2).strip() in PHRASE_MAP:

@@ -5,7 +5,12 @@ import time
 import httpx
 
 from paper2jp_worker.models import GlossaryTerm, TranslationStyle
-from paper2jp_worker.translator.pfml3 import STOP_TOKENS, build_pfml3_prompt, clean_pfml3_output
+from paper2jp_worker.translator.pfml3 import (
+    STOP_TOKENS,
+    build_pfml3_prompt,
+    clean_pfml3_output,
+    compute_dynamic_max_tokens,
+)
 
 
 class LlamaCppPlamoTranslator:
@@ -49,6 +54,7 @@ class LlamaCppPlamoTranslator:
             glossary=glossary,
             max_prompt_chars=self.max_prompt_chars,
         )
+        n_predict = compute_dynamic_max_tokens(text, self.max_tokens)
         last_err: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             try:
@@ -57,7 +63,7 @@ class LlamaCppPlamoTranslator:
                     json={
                         "prompt": prompt,
                         "temperature": 0.0,
-                        "n_predict": self.max_tokens,
+                        "n_predict": n_predict,
                         "stop": STOP_TOKENS,
                     },
                 )

@@ -580,6 +580,10 @@ class DoclingPdfParser:
         formula_enrichment: bool = False,
         images_scale: float = 1.5,
         table_mode: str = "fast",
+        pdf_backend: str = "dlparse_v4",
+        layout_batch_size: int = 32,
+        table_batch_size: int = 4,
+        ocr_batch_size: int = 4,
         num_threads: int = 0,
         max_pages: int = 120,
         timeout_sec: float = 300.0,
@@ -589,6 +593,10 @@ class DoclingPdfParser:
         self.formula_enrichment = formula_enrichment
         self.images_scale = images_scale
         self.table_mode = table_mode
+        self.pdf_backend = pdf_backend
+        self.layout_batch_size = layout_batch_size
+        self.table_batch_size = table_batch_size
+        self.ocr_batch_size = ocr_batch_size
         self.num_threads = num_threads
         self.max_pages = max_pages
         self.timeout_sec = timeout_sec
@@ -597,8 +605,10 @@ class DoclingPdfParser:
     def _get_converter(self) -> Any:
         if self._converter is not None:
             return self._converter
+        import logging
         import os
 
+        logger = logging.getLogger("paper2jp-worker")
         try:
             from docling.datamodel.accelerator_options import AcceleratorOptions
             from docling.datamodel.base_models import InputFormat
@@ -617,22 +627,54 @@ class DoclingPdfParser:
         threads = self.num_threads if self.num_threads > 0 else max(2, min(8, os.cpu_count() or 4))
         mode = TableFormerMode.FAST if self.table_mode == "fast" else TableFormerMode.ACCURATE
 
-        pipeline_options = PdfPipelineOptions(
-            do_table_structure=True,
-            table_structure_options=TableStructureOptions(mode=mode),
-            do_formula_enrichment=self.formula_enrichment,
-            generate_page_images=False,
-            generate_picture_images=True,
-            images_scale=self.images_scale,
-            do_ocr=self.do_ocr,
-            accelerator_options=AcceleratorOptions(device=self.device, num_threads=threads),
-        )
+        options_kwargs: dict[str, Any] = {
+            "do_table_structure": True,
+            "table_structure_options": TableStructureOptions(mode=mode),
+            "do_formula_enrichment": self.formula_enrichment,
+            "generate_page_images": False,
+            "generate_picture_images": True,
+            "images_scale": self.images_scale,
+            "do_ocr": self.do_ocr,
+            "accelerator_options": AcceleratorOptions(device=self.device, num_threads=threads),
+        }
+
+        try:
+            from docling.datamodel.pipeline_options import ThreadedPdfPipelineOptions
+
+            layout_batch = (
+                min(max(1, self.layout_batch_size), 8)
+                if self.device == "cpu"
+                else max(1, self.layout_batch_size)
+            )
+            pipeline_options: Any = ThreadedPdfPipelineOptions(
+                **options_kwargs,
+                layout_batch_size=layout_batch,
+                table_batch_size=max(1, self.table_batch_size),
+                ocr_batch_size=max(1, self.ocr_batch_size),
+            )
+        except ImportError:
+            logger.info(
+                "ThreadedPdfPipelineOptions unavailable; falling back to PdfPipelineOptions."
+            )
+            pipeline_options = PdfPipelineOptions(**options_kwargs)
+
         if hasattr(pipeline_options, "document_timeout") and self.timeout_sec > 0:
             pipeline_options.document_timeout = self.timeout_sec
 
+        format_option_kwargs: dict[str, Any] = {"pipeline_options": pipeline_options}
+        if self.pdf_backend == "pypdfium2":
+            try:
+                from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
+
+                format_option_kwargs["backend"] = PyPdfiumDocumentBackend
+            except ImportError:
+                logger.warning(
+                    "PyPdfiumDocumentBackend unavailable; falling back to default Docling backend."
+                )
+
         self._converter = DocumentConverter(
             format_options={
-                InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options),
+                InputFormat.PDF: PdfFormatOption(**format_option_kwargs),
             }
         )
         return self._converter

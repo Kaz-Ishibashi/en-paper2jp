@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -37,6 +38,10 @@ logger = logging.getLogger("paper2jp-worker")
 ProgressCallback = Callable[[str, int, int, str], None]
 PartialIrCallback = Callable[[DocumentIR], None]
 
+SEG_TAG_RE = re.compile(r'<div\s+data-seg="(\d+)">([\s\S]*?)</div>')
+SEG_FULLMATCH_RE = re.compile(r'^\s*(?:<div\s+data-seg="\d+">[\s\S]*?</div>\s*)+$')
+SHORT_BATCH_MAX_ITEM_LEN = 280
+
 
 def build_parser(settings: WorkerSettings) -> PdfParser:
     if settings.parser_backend == "docling":
@@ -46,6 +51,10 @@ def build_parser(settings: WorkerSettings) -> PdfParser:
             formula_enrichment=settings.docling_formula_enrichment,
             images_scale=settings.docling_images_scale,
             table_mode=settings.docling_table_mode,
+            pdf_backend=settings.docling_pdf_backend,
+            layout_batch_size=settings.docling_layout_batch_size,
+            table_batch_size=settings.docling_table_batch_size,
+            ocr_batch_size=settings.docling_ocr_batch_size,
             num_threads=settings.docling_num_threads,
             max_pages=settings.docling_max_pages,
             timeout_sec=settings.docling_timeout_sec,
@@ -71,6 +80,71 @@ def build_translator(settings: WorkerSettings) -> Translator:
     return MockTranslator()
 
 
+def pack_short_batch(protected_items: list[str]) -> str:
+    """Wrap multiple protected short strings in indexed HTML divs for one-shot translation."""
+    return "\n".join(f'<div data-seg="{i}">{text}</div>' for i, text in enumerate(protected_items))
+
+
+def parse_short_batch_output(translated: str, expected_count: int) -> list[str] | None:
+    """Strictly parse a batched HTML translation response; return None on any mismatch."""
+    if not translated or not SEG_FULLMATCH_RE.match(translated):
+        return None
+    matches = list(SEG_TAG_RE.finditer(translated))
+    if len(matches) != expected_count:
+        return None
+    results: list[str] = []
+    for expected_idx, match in enumerate(matches):
+        if int(match.group(1)) != expected_idx:
+            return None
+        inner = match.group(2).strip()
+        if _has_unsafe_seg_marker(inner):
+            return None
+        results.append(inner)
+    return results
+
+
+UNSAFE_SEG_MARKER_RE = re.compile(r"<div\s+data-seg=|</div\s*>", re.IGNORECASE)
+
+
+def _has_unsafe_seg_marker(text: str) -> bool:
+    return bool(UNSAFE_SEG_MARKER_RE.search(text))
+
+
+def _group_short_items(
+    items: list[tuple[tuple[str, TranslationStyle], str, str]],
+    max_items: int,
+    max_chars: int,
+) -> list[list[tuple[tuple[str, TranslationStyle], str, str]]]:
+    """Group short, delimiter-safe items into batches capped by count and character budget."""
+    safe_max_items = max(1, max_items)
+    safe_max_chars = max(1, max_chars)
+    groups: list[list[tuple[tuple[str, TranslationStyle], str, str]]] = []
+    current: list[tuple[tuple[str, TranslationStyle], str, str]] = []
+    current_chars = 0
+
+    for entry in items:
+        _key, src, _ctx = entry
+        if len(src) > SHORT_BATCH_MAX_ITEM_LEN or _has_unsafe_seg_marker(src):
+            if current:
+                groups.append(current)
+                current = []
+                current_chars = 0
+            groups.append([entry])
+            continue
+        if current and (
+            len(current) >= safe_max_items or current_chars + len(src) > safe_max_chars
+        ):
+            groups.append(current)
+            current = []
+            current_chars = 0
+        current.append(entry)
+        current_chars += len(src)
+
+    if current:
+        groups.append(current)
+    return groups
+
+
 def _translate_with_math(
     translator: Translator,
     text: str,
@@ -94,6 +168,81 @@ def _translate_with_math(
         glossary=glossary,
     )
     return restore_math(translated, tokens)
+
+
+def _translate_short_batch(
+    translator: Translator,
+    items: list[tuple[tuple[str, TranslationStyle], str, str]],
+    *,
+    style: TranslationStyle,
+    context: str | None,
+    glossary: list[GlossaryTerm],
+    abort_event: threading.Event | None = None,
+) -> tuple[list[str], int]:
+    """Translate short independent items in one batched call with strict per-item fallback.
+
+    Returns (translations_in_order, actual_translator_calls).
+    """
+    if abort_event and abort_event.is_set():
+        raise RuntimeError("Translation aborted due to sibling task failure")
+    if not items:
+        return [], 0
+    if len(items) == 1:
+        _key, src, item_ctx = items[0]
+        ja = _translate_with_math(
+            translator,
+            src,
+            style=style,
+            context=item_ctx or context,
+            history=None,
+            glossary=glossary,
+            abort_event=abort_event,
+        )
+        return [ja], 1
+
+    protected_list: list[str] = []
+    tokens_list: list[dict[str, str]] = []
+    for _key, src, _ctx in items:
+        prot, tok = protect_math(src)
+        protected_list.append(prot)
+        tokens_list.append(tok)
+
+    packed = pack_short_batch(protected_list)
+    translated = translator.translate(
+        packed,
+        style=style,
+        context=context,
+        history=None,
+        glossary=glossary,
+    )
+    parsed = parse_short_batch_output(translated, len(items))
+    if parsed is not None and all(
+        (not items[i][1].strip()) or bool(parsed[i]) for i in range(len(items))
+    ):
+        restored = [restore_math(parsed[i], tokens_list[i]) for i in range(len(items))]
+        return restored, 1
+
+    logger.debug(
+        "Short-batch tag validation failed for %d item(s); falling back to per-item translation.",
+        len(items),
+    )
+    results: list[str] = []
+    calls = 0
+    for _key, src, item_ctx in items:
+        if abort_event and abort_event.is_set():
+            raise RuntimeError("Translation aborted due to sibling task failure")
+        ja = _translate_with_math(
+            translator,
+            src,
+            style=style,
+            context=item_ctx or context,
+            history=None,
+            glossary=glossary,
+            abort_event=abort_event,
+        )
+        results.append(ja)
+        calls += 1
+    return results, calls
 
 
 def _run_batch_fail_fast(
@@ -142,6 +291,8 @@ def _translate_structured_content(
     glossary: list[GlossaryTerm],
     history_window_size: int = 4,
     translation_concurrency: int = 4,
+    batch_max_items: int = 12,
+    batch_max_chars: int = 1400,
     progress_throttle_sec: float = 1.5,
     parse_sec: float = 0.0,
     postprocess_sec: float = 0.0,
@@ -296,10 +447,15 @@ def _translate_structured_content(
                 first_section_id = sec.id
                 break
 
-    # Partition independent unique items into Phase A (title/abstract/headings)
-    # and Phase B (captions/table cells).
-    phase_a_unique: dict[tuple[str, TranslationStyle], tuple[str, str]] = {}
-    phase_b_unique: dict[tuple[str, TranslationStyle], tuple[str, str]] = {}
+    # Partition unique items:
+    # - Stage 1 (opening): title, abstract, and first section heading for ultra-fast TTFR.
+    # - Stage 2 (overlapped pool): first section body, other sections, batched
+    #   headings/tables, captions, and list items.
+    opening_unique: dict[tuple[str, TranslationStyle], tuple[str, str]] = {}
+    remaining_headings_unique: dict[tuple[str, TranslationStyle], tuple[str, str]] = {}
+    caption_unique: dict[tuple[str, TranslationStyle], tuple[str, str]] = {}
+    table_header_unique: dict[tuple[str, TranslationStyle], tuple[str, str]] = {}
+    table_cell_unique: dict[tuple[str, TranslationStyle], tuple[str, str]] = {}
     seen_unique: set[tuple[str, TranslationStyle]] = set()
 
     def queue_unique(
@@ -316,41 +472,69 @@ def _translate_structured_content(
             bucket[key] = (stripped, ctx)
 
     if title_en.strip():
-        queue_unique(phase_a_unique, title_en, "学術論文のタイトル")
+        queue_unique(opening_unique, title_en, "学術論文のタイトル")
     if abstract_en.strip():
         queue_unique(
-            phase_a_unique,
+            opening_unique,
             abstract_en,
             f"論文タイトル: {title_en} / 要旨(Abstract)",
         )
+    if first_section_id:
+        for b in blocks:
+            if not b.skip_translation and b.kind == "heading" and b.section_id == first_section_id:
+                queue_unique(opening_unique, b.source_en, base_context)
     for b in blocks:
         if not b.skip_translation and b.kind == "heading":
-            queue_unique(phase_a_unique, b.source_en, base_context)
+            queue_unique(remaining_headings_unique, b.source_en, base_context)
     for a in assets:
         if a.caption_en.strip():
-            queue_unique(phase_b_unique, a.caption_en, f"{base_context}\n{a.label} のキャプション")
+            queue_unique(caption_unique, a.caption_en, f"{base_context}\n{a.label} のキャプション")
         if a.kind == "table":
             for h in a.table_headers_en:
                 if not is_numeric_only_cell(h):
-                    queue_unique(phase_b_unique, h, f"{base_context}\n{a.label} の表見出し")
+                    queue_unique(table_header_unique, h, f"{base_context}\n{a.label} の表見出し")
             for row in a.table_rows_en:
                 for cell in row:
                     if not is_numeric_only_cell(cell):
-                        queue_unique(phase_b_unique, cell, f"{base_context}\n{a.label} の表セル")
+                        queue_unique(table_cell_unique, cell, f"{base_context}\n{a.label} の表セル")
 
+    heading_blocks = [b for b in blocks if not b.skip_translation and b.kind == "heading"]
     non_heading_body = [b for b in blocks if not b.skip_translation and b.kind != "heading"]
-    total_units = max(1, len(phase_a_unique) + len(phase_b_unique) + len(non_heading_body))
+    unique_total = (
+        len(opening_unique)
+        + len(remaining_headings_unique)
+        + len(caption_unique)
+        + len(table_header_unique)
+        + len(table_cell_unique)
+    )
+    total_units = max(1, unique_total + len(non_heading_body))
     completed = 0
     max_workers = max(1, translation_concurrency)
     t_translate_start = time.perf_counter()
 
-    def bump_progress(msg: str, *, include_count: bool = False, force: bool = False) -> None:
+    def bump_progress(
+        msg: str,
+        *,
+        delta: int = 1,
+        include_count: bool = False,
+        force: bool = False,
+    ) -> None:
         nonlocal completed
         with lock:
-            completed += 1
+            completed += delta
             cur = completed
         formatted = f"{msg} ({cur}/{total_units})" if include_count else msg
         report("translating", cur, total_units, formatted, force=force)
+
+    def sync_headings_from_cache() -> None:
+        with lock:
+            for b in heading_blocks:
+                key = (b.source_en.strip(), translation_style)
+                if key in exact_cache:
+                    ja = exact_cache[key]
+                    block_translations[b.id] = ja
+                    if b.section_id:
+                        section_ja_by_id[b.section_id] = ja
 
     def make_unique_task(
         key: tuple[str, TranslationStyle],
@@ -377,56 +561,55 @@ def _translate_structured_content(
 
         return _run
 
-    report("translating", 0, total_units, "タイトル・要旨・見出しを翻訳中...", force=True)
+    def make_batch_task(
+        batch_items: list[tuple[tuple[str, TranslationStyle], str, str]],
+        batch_context: str,
+        label: str,
+        *,
+        update_headings: bool = False,
+    ) -> Callable[[threading.Event], None]:
+        def _run(abort_ev: threading.Event) -> None:
+            nonlocal translation_calls, total_source_chars
+            translations, actual_calls = _translate_short_batch(
+                translator,
+                batch_items,
+                style=translation_style,
+                context=batch_context,
+                glossary=glossary,
+                abort_event=abort_ev,
+            )
+            with lock:
+                for (key, _src, _ctx), ja in zip(batch_items, translations, strict=True):
+                    exact_cache[key] = ja
+                translation_calls += actual_calls
+                total_source_chars += sum(len(s) for _, s, _ in batch_items)
+            if update_headings:
+                sync_headings_from_cache()
+            if abort_ev.is_set():
+                return
+            bump_progress(label, delta=len(batch_items), include_count=True)
 
-    # --- Phase A: Title, Abstract, Headings (parallel) ---
+        return _run
+
+    report("translating", 0, total_units, "タイトル・要旨を翻訳中...", force=True)
+
+    # --- Stage 1: Title, Abstract, and first section heading (ultra-fast TTFR) ---
     _run_batch_fail_fast(
         [
-            (src[:30], make_unique_task(key, src, ctx, "見出し・要旨を翻訳中..."))
-            for key, (src, ctx) in phase_a_unique.items()
+            (src[:30], make_unique_task(key, src, ctx, "タイトル・要旨を翻訳中..."))
+            for key, (src, ctx) in opening_unique.items()
         ],
         max_workers,
     )
+    sync_headings_from_cache()
 
-    for b in blocks:
-        if not b.skip_translation and b.kind == "heading":
-            ja = exact_cache.get((b.source_en.strip(), translation_style), "")
-            with lock:
-                block_translations[b.id] = ja
-                if b.section_id:
-                    section_ja_by_id[b.section_id] = ja
+    if partial_ir_cb and (title_en.strip() or abstract_en.strip()):
+        partial_ir_cb(build_current_ir())
 
-    # Translate the first non-reference section immediately for progressive reading.
+    # --- Stage 2: Fully overlapped parallel pool (first section + remaining sections + batches) ---
     first_section_blocks = [
         b for b in non_heading_body if first_section_id and b.section_id == first_section_id
     ]
-    if first_section_blocks:
-        sec_title = section_titles.get(first_section_id or "", "")
-        ctx = f"{base_context}\n現在のセクション: {sec_title}" if sec_title else base_context
-        first_history: list[tuple[str, str]] = []
-        for b in first_section_blocks:
-            ja = _translate_with_math(
-                translator,
-                b.source_en,
-                style=translation_style,
-                context=ctx,
-                history=first_history[-history_window_size:] if b.kind == "paragraph" else None,
-                glossary=glossary,
-            )
-            with lock:
-                block_translations[b.id] = ja
-            if b.kind == "paragraph":
-                first_history.append((b.source_en, ja))
-                if len(first_history) > history_window_size:
-                    first_history.pop(0)
-            record_call(b.source_en)
-            bump_progress("導入セクションを翻訳中...")
-
-    # Flush partial IR so readers can open Title + Abstract + Introduction right away!
-    if partial_ir_cb and (title_en.strip() or abstract_en.strip() or first_section_blocks):
-        partial_ir_cb(build_current_ir())
-
-    # --- Phase B: Section-parallel paragraphs + concurrent list items & assets ---
     remaining_body = [
         b for b in non_heading_body if not (first_section_id and b.section_id == first_section_id)
     ]
@@ -438,6 +621,38 @@ def _translate_structured_content(
             section_para_groups.setdefault(sec_key, []).append(b)
         else:
             independent_body.append(b)
+
+    def make_first_section_task(
+        sec_blocks: list[DocumentBlock],
+    ) -> Callable[[threading.Event], None]:
+        def _run(abort_ev: threading.Event) -> None:
+            sec_title = section_titles.get(first_section_id or "", "")
+            ctx = f"{base_context}\n現在のセクション: {sec_title}" if sec_title else base_context
+            first_history: list[tuple[str, str]] = []
+            for b in sec_blocks:
+                ja = _translate_with_math(
+                    translator,
+                    b.source_en,
+                    style=translation_style,
+                    context=ctx,
+                    history=first_history[-history_window_size:] if b.kind == "paragraph" else None,
+                    glossary=glossary,
+                    abort_event=abort_ev,
+                )
+                with lock:
+                    block_translations[b.id] = ja
+                if b.kind == "paragraph":
+                    first_history.append((b.source_en, ja))
+                    if len(first_history) > history_window_size:
+                        first_history.pop(0)
+                record_call(b.source_en)
+                if abort_ev.is_set():
+                    return
+                bump_progress("導入セクションを翻訳中", include_count=True)
+            if partial_ir_cb and not abort_ev.is_set():
+                partial_ir_cb(build_current_ir())
+
+        return _run
 
     def make_section_task(
         sec_key: str,
@@ -493,17 +708,61 @@ def _translate_structured_content(
 
         return _run
 
-    phase_b_tasks: list[tuple[str, Callable[[threading.Event], None]]] = []
+    stage2_tasks: list[tuple[str, Callable[[threading.Event], None]]] = []
+    if first_section_blocks:
+        stage2_tasks.append(("sec:first", make_first_section_task(first_section_blocks)))
     for sec_key, sec_blocks in section_para_groups.items():
-        phase_b_tasks.append((f"sec:{sec_key}", make_section_task(sec_key, sec_blocks)))
-    for b in independent_body:
-        phase_b_tasks.append((f"item:{b.id}", make_list_item_task(b)))
-    for key, (src, ctx) in phase_b_unique.items():
-        phase_b_tasks.append(
-            (f"asset:{src[:24]}", make_unique_task(key, src, ctx, "図表・キャプションを翻訳中..."))
+        stage2_tasks.append((f"sec:{sec_key}", make_section_task(sec_key, sec_blocks)))
+
+    heading_entries = [(k, s, c) for k, (s, c) in remaining_headings_unique.items()]
+    for idx, batch in enumerate(
+        _group_short_items(heading_entries, batch_max_items, batch_max_chars)
+    ):
+        stage2_tasks.append(
+            (
+                f"heading_batch:{idx}",
+                make_batch_task(batch, base_context, "見出しを翻訳中", update_headings=True),
+            )
         )
 
-    _run_batch_fail_fast(phase_b_tasks, max_workers)
+    for b in independent_body:
+        stage2_tasks.append((f"item:{b.id}", make_list_item_task(b)))
+    for key, (src, ctx) in caption_unique.items():
+        stage2_tasks.append(
+            (f"cap:{src[:24]}", make_unique_task(key, src, ctx, "図表キャプションを翻訳中..."))
+        )
+
+    header_entries = [(k, s, c) for k, (s, c) in table_header_unique.items()]
+    for idx, batch in enumerate(
+        _group_short_items(header_entries, batch_max_items, batch_max_chars)
+    ):
+        stage2_tasks.append(
+            (
+                f"tab_hdr:{idx}",
+                make_batch_task(
+                    batch,
+                    f"{base_context}\n表見出し（table headers）",
+                    "表見出しをまとめ翻訳中",
+                ),
+            )
+        )
+
+    cell_entries = [(k, s, c) for k, (s, c) in table_cell_unique.items()]
+    for idx, batch in enumerate(_group_short_items(cell_entries, batch_max_items, batch_max_chars)):
+        stage2_tasks.append(
+            (
+                f"tab_cell:{idx}",
+                make_batch_task(
+                    batch,
+                    f"{base_context}\n表セル（table cells）",
+                    "表セルをまとめ翻訳中",
+                ),
+            )
+        )
+
+    _run_batch_fail_fast(stage2_tasks, max_workers)
+    # Final sync ensures headings whose text matched another bucket are always populated.
+    sync_headings_from_cache()
 
     # Trigger exact-cache hit counting consistently for telemetry logs.
     _ = lookup_cached(title_en)
@@ -555,6 +814,8 @@ def translate_document_ir(
     glossary: list[GlossaryTerm],
     history_window_size: int = 4,
     translation_concurrency: int = 4,
+    batch_max_items: int = 12,
+    batch_max_chars: int = 1400,
     progress_throttle_sec: float = 1.5,
     progress_cb: ProgressCallback | None = None,
     partial_ir_cb: PartialIrCallback | None = None,
@@ -574,6 +835,8 @@ def translate_document_ir(
         glossary=glossary,
         history_window_size=history_window_size,
         translation_concurrency=translation_concurrency,
+        batch_max_items=batch_max_items,
+        batch_max_chars=batch_max_chars,
         progress_throttle_sec=progress_throttle_sec,
         progress_cb=progress_cb,
         partial_ir_cb=partial_ir_cb,
@@ -675,6 +938,8 @@ def run_paper_pipeline(
     glossary: list[GlossaryTerm],
     history_window_size: int = 4,
     translation_concurrency: int = 4,
+    batch_max_items: int = 12,
+    batch_max_chars: int = 1400,
     max_chunk_words: int = 160,
     max_chunk_sentences: int = 4,
     progress_throttle_sec: float = 1.5,
@@ -716,6 +981,8 @@ def run_paper_pipeline(
         glossary=glossary,
         history_window_size=history_window_size,
         translation_concurrency=translation_concurrency,
+        batch_max_items=batch_max_items,
+        batch_max_chars=batch_max_chars,
         progress_throttle_sec=progress_throttle_sec,
         parse_sec=parse_sec,
         postprocess_sec=postprocess_sec,
