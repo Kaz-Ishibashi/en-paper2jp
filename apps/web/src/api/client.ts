@@ -104,3 +104,77 @@ export async function downloadExportHtml(
   a.remove();
   window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
+
+export async function fetchExportMarkdown(
+  paperId: string,
+  options: { mode: "full" | "notes"; includeNotes?: boolean; download?: boolean },
+): Promise<{ content: string; filename: string }> {
+  const params = new URLSearchParams();
+  params.set("mode", options.mode);
+  if (options.includeNotes === false) params.set("includeNotes", "false");
+  if (options.download) params.set("download", "true");
+
+  const res = await fetch(
+    `/api/papers/${encodeURIComponent(paperId)}/export.md?${params.toString()}`,
+    { credentials: "include" },
+  );
+  if (res.status === 401) {
+    unauthorizedHandler?.();
+  }
+  if (!res.ok) {
+    throw new Error(await readApiError(res, "Markdown出力に失敗しました"));
+  }
+  const content = await res.text();
+  const disp = res.headers.get("Content-Disposition") ?? "";
+  const match = /filename="([^"]+)"/i.exec(disp);
+  const filename =
+    match?.[1] || `paper.${options.mode === "notes" ? "notes" : "bilingual"}.md`;
+  return { content, filename };
+}
+
+export async function downloadExportMarkdown(
+  paperId: string,
+  options: { mode: "full" | "notes"; includeNotes?: boolean },
+): Promise<void> {
+  const { content, filename } = await fetchExportMarkdown(paperId, {
+    ...options,
+    download: true,
+  });
+  const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = objectUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+}
+
+export async function downloadGlossaryFile(
+  glossaryId: string,
+  format: "csv" | "tsv",
+): Promise<void> {
+  const res = await fetch(
+    `/api/glossaries/${encodeURIComponent(glossaryId)}/export?format=${format}`,
+    { credentials: "include" },
+  );
+  if (res.status === 401) {
+    unauthorizedHandler?.();
+  }
+  if (!res.ok) {
+    throw new Error(await readApiError(res, "用語集の出力に失敗しました"));
+  }
+  const blob = await res.blob();
+  const disp = res.headers.get("Content-Disposition") ?? "";
+  const match = /filename="([^"]+)"/i.exec(disp);
+  const filename = match?.[1] || `glossary.${format}`;
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = objectUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+}

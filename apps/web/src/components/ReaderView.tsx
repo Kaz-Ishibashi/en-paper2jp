@@ -7,7 +7,13 @@ import type {
   HighlightColor,
   TranslationStyle,
 } from "@en-paper2jp/schema";
-import { api, downloadExportHtml, readApiError } from "../api/client";
+import {
+  api,
+  downloadExportHtml,
+  downloadExportMarkdown,
+  fetchExportMarkdown,
+  readApiError,
+} from "../api/client";
 import {
   buildAssetPlacementMap,
   type FigurePlacementMode,
@@ -79,11 +85,23 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
   const [retranslateError, setRetranslateError] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [copyNotice, setCopyNotice] = useState<string | null>(null);
+
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0);
+  const [annotationsOnly, setAnnotationsOnly] = useState(false);
 
   const [editingNoteBlockId, setEditingNoteBlockId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
   const [retransBlockId, setRetransBlockId] = useState<string | null>(null);
   const [retransContext, setRetransContext] = useState("");
+  const [quickGlossaryBlockId, setQuickGlossaryBlockId] = useState<string | null>(null);
+  const [quickTermSource, setQuickTermSource] = useState("");
+  const [quickTermTarget, setQuickTermTarget] = useState("");
+  const [quickGlossaryId, setQuickGlossaryId] = useState("");
+  const [quickGlossaryBusy, setQuickGlossaryBusy] = useState(false);
   const [trackedBlockJob, setTrackedBlockJob] = useState<{
     jobId: string;
     blockId: string;
@@ -91,14 +109,53 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
   const [blockErrors, setBlockErrors] = useState<Record<string, string>>({});
   const [pdfDrawerPage, setPdfDrawerPage] = useState<number | null>(null);
   const scrollRestoredRef = useRef(false);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
 
   const { layout, langMode, figureMode, showToc, showAnnotations, includeNotesOnExport } = prefs;
 
   useEffect(() => {
-    if (pdfDrawerPage === null) return;
+    if (!copyNotice) return;
+    const t = window.setTimeout(() => setCopyNotice(null), 2600);
+    return () => window.clearTimeout(t);
+  }, [copyNotice]);
+
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const onDown = (ev: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(ev.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [exportMenuOpen]);
+
+  useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
-      if (
-        ev.key === "Escape" &&
+      const target = ev.target as HTMLElement | null;
+      const inEditable =
+        target?.tagName === "INPUT" ||
+        target?.tagName === "TEXTAREA" ||
+        target?.tagName === "SELECT" ||
+        target?.isContentEditable;
+
+      if (ev.key === "/" && !inEditable && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+        ev.preventDefault();
+        setSearchOpen(true);
+        window.setTimeout(() => searchInputRef.current?.focus(), 0);
+        return;
+      }
+
+      if (ev.key !== "Escape") return;
+      if (exportMenuOpen) {
+        setExportMenuOpen(false);
+      } else if (quickGlossaryBlockId !== null) {
+        setQuickGlossaryBlockId(null);
+      } else if (searchOpen) {
+        setSearchOpen(false);
+      } else if (
+        pdfDrawerPage !== null &&
         modalAsset === null &&
         !retranslateOpen &&
         editingNoteBlockId === null &&
@@ -109,7 +166,16 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [pdfDrawerPage, modalAsset, retranslateOpen, editingNoteBlockId, retransBlockId]);
+  }, [
+    exportMenuOpen,
+    quickGlossaryBlockId,
+    searchOpen,
+    pdfDrawerPage,
+    modalAsset,
+    retranslateOpen,
+    editingNoteBlockId,
+    retransBlockId,
+  ]);
 
   function updatePref<K extends keyof ReaderPrefs>(key: K, value: ReaderPrefs[K]) {
     setPrefs((prev) => {
@@ -449,6 +515,7 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
   async function handleExportHtml() {
     setExportError(null);
     setExporting(true);
+    setExportMenuOpen(false);
     try {
       await downloadExportHtml(paperId, {
         includeNotes: includeNotesOnExport,
@@ -461,13 +528,148 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
     }
   }
 
+  async function handleExportMarkdown(mode: "full" | "notes") {
+    setExportError(null);
+    setExporting(true);
+    setExportMenuOpen(false);
+    try {
+      await downloadExportMarkdown(paperId, {
+        mode,
+        includeNotes: includeNotesOnExport,
+      });
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : "Markdown出力に失敗しました");
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  async function copyTextSafely(text: string): Promise<void> {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        return;
+      } catch {
+        // Fall back for non-HTTPS LAN origins or denied clipboard permissions
+      }
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "true");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    if (!ok) {
+      throw new Error("クリップボードへのコピーが許可されていません");
+    }
+  }
+
+  async function handleCopyMarkdownNotes() {
+    setExportError(null);
+    setExportMenuOpen(false);
+    try {
+      const { content } = await fetchExportMarkdown(paperId, {
+        mode: "notes",
+        includeNotes: true,
+      });
+      await copyTextSafely(content);
+      setCopyNotice("メモ抜粋Markdownをコピーしました");
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : "コピーに失敗しました");
+    }
+  }
+
+  async function handleCopyBibtex() {
+    setExportError(null);
+    setExportMenuOpen(false);
+    try {
+      const res = await api.api.papers[":id"].bibtex.$get({ param: { id: paperId } });
+      if (!res.ok) throw new Error(await readApiError(res, "BibTeXの取得に失敗しました"));
+      const data = await res.json();
+      await copyTextSafely(data.bibtex);
+      setCopyNotice(`BibTeX (${data.citeKey}) をコピーしました`);
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : "BibTeXのコピーに失敗しました");
+    }
+  }
+
+  async function handleQuickGlossarySubmit(blockId: string) {
+    const src = quickTermSource.trim();
+    const tgt = quickTermTarget.trim();
+    if (!src || !tgt) {
+      setBlockErrors((prev) => ({ ...prev, [blockId]: "原語と訳語の両方を入力してください" }));
+      return;
+    }
+    setQuickGlossaryBusy(true);
+    setBlockErrors((prev) => {
+      const next = { ...prev };
+      delete next[blockId];
+      return next;
+    });
+    try {
+      const ownedGlossaries = (glossariesQuery.data ?? []).filter((g) => g.isOwner);
+      let targetGlossaryId =
+        quickGlossaryId && ownedGlossaries.some((g) => g.id === quickGlossaryId)
+          ? quickGlossaryId
+          : ownedGlossaries[0]?.id ?? "";
+
+      if (!targetGlossaryId) {
+        const createRes = await api.api.glossaries.$post({
+          json: { name: "マイ用語集", domain: "general", description: "リーダーから追加" },
+        });
+        if (!createRes.ok) {
+          throw new Error(await readApiError(createRes, "用語集の作成に失敗しました"));
+        }
+        targetGlossaryId = (await createRes.json()).glossary.id;
+        void queryClient.invalidateQueries({ queryKey: ["glossaries"] });
+      }
+
+      const entryRes = await api.api.glossaries[":id"].entries.$post({
+        param: { id: targetGlossaryId },
+        json: { sourceTerm: src, targetTerm: tgt, note: "" },
+      });
+      if (!entryRes.ok) {
+        throw new Error(await readApiError(entryRes, "用語の登録に失敗しました"));
+      }
+      void queryClient.invalidateQueries({ queryKey: ["glossary", targetGlossaryId] });
+      void queryClient.invalidateQueries({ queryKey: ["glossaries"] });
+
+      const reRes = await api.api.papers[":id"].blocks[":blockId"].retranslate.$post({
+        param: { id: paperId, blockId },
+        json: { glossaryId: targetGlossaryId },
+      });
+      if (!reRes.ok) {
+        throw new Error(await readApiError(reRes, "段落の再翻訳開始に失敗しました"));
+      }
+      const data = await reRes.json();
+      setTrackedBlockJob({ jobId: data.jobId, blockId });
+      setQuickGlossaryBlockId(null);
+      setQuickTermSource("");
+      setQuickTermTarget("");
+      setCopyNotice(`「${src} → ${tgt}」を用語集に登録し再翻訳を開始しました`);
+      void queryClient.invalidateQueries({ queryKey: ["papers-monitor"] });
+    } catch (err) {
+      setBlockErrors((prev) => ({
+        ...prev,
+        [blockId]: err instanceof Error ? err.message : "用語登録に失敗しました",
+      }));
+    } finally {
+      setQuickGlossaryBusy(false);
+    }
+  }
+
   function renderBlockToolsAndNote(block: DocumentBlock, allowRetranslate: boolean) {
     const ann = annotationMap.get(block.id);
     const isTargetBlockRunning = trackedBlockJob?.blockId === block.id;
     const blockError = blockErrors[block.id];
     const isEditingNote = editingNoteBlockId === block.id;
     const isRetransOpen = retransBlockId === block.id;
+    const isQuickGlossaryOpen = quickGlossaryBlockId === block.id;
     const canRetranslate = allowRetranslate && isOwner && !block.skip_translation && !isPartial;
+    const ownedGlossaries = (glossariesQuery.data ?? []).filter((g) => g.isOwner);
 
     return (
       <>
@@ -517,18 +719,45 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
           </button>
 
           {canRetranslate && (
-            <button
-              type="button"
-              className="block-tool-btn"
-              disabled={anyJobActive}
-              onClick={() => {
-                setRetransBlockId(isRetransOpen ? null : block.id);
-                setEditingNoteBlockId(null);
-                setRetransContext("");
-              }}
-            >
-              この段落を再翻訳
-            </button>
+            <>
+              <button
+                type="button"
+                className="block-tool-btn"
+                disabled={anyJobActive}
+                onClick={() => {
+                  setRetransBlockId(isRetransOpen ? null : block.id);
+                  setEditingNoteBlockId(null);
+                  setQuickGlossaryBlockId(null);
+                  setRetransContext("");
+                }}
+              >
+                この段落を再翻訳
+              </button>
+              <button
+                type="button"
+                className="block-tool-btn"
+                disabled={anyJobActive}
+                onClick={() => {
+                  if (isQuickGlossaryOpen) {
+                    setQuickGlossaryBlockId(null);
+                    return;
+                  }
+                  const sel = window.getSelection()?.toString().trim() ?? "";
+                  setQuickTermSource(sel && sel.length <= 120 ? sel : "");
+                  setQuickTermTarget("");
+                  const defaultGid =
+                    ownedGlossaries.find((g) => g.id === paperMeta?.glossaryId)?.id ??
+                    ownedGlossaries[0]?.id ??
+                    "";
+                  setQuickGlossaryId(defaultGid);
+                  setQuickGlossaryBlockId(block.id);
+                  setRetransBlockId(null);
+                  setEditingNoteBlockId(null);
+                }}
+              >
+                用語追加
+              </button>
+            </>
           )}
 
           <button
@@ -591,6 +820,72 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
           </div>
         )}
 
+        {isQuickGlossaryOpen && (
+          <form
+            className="block-glossary-bar"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleQuickGlossarySubmit(block.id);
+            }}
+          >
+            <div className="block-glossary-fields">
+              <input
+                className="input"
+                type="text"
+                required
+                maxLength={120}
+                aria-label="原語（EN）"
+                placeholder="原語（例: generalization）"
+                value={quickTermSource}
+                onChange={(e) => setQuickTermSource(e.target.value)}
+              />
+              <input
+                className="input"
+                type="text"
+                required
+                maxLength={120}
+                aria-label="指定訳語（JA）"
+                placeholder="訳語（例: 汎化性能）"
+                value={quickTermTarget}
+                onChange={(e) => setQuickTermTarget(e.target.value)}
+              />
+              <select
+                className="select"
+                aria-label="登録先の用語集"
+                value={quickGlossaryId}
+                onChange={(e) => setQuickGlossaryId(e.target.value)}
+              >
+                {ownedGlossaries.length === 0 ? (
+                  <option value="">マイ用語集（自動作成）</option>
+                ) : (
+                  ownedGlossaries.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+            <div className="block-editor-actions">
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={quickGlossaryBusy}
+                onClick={() => setQuickGlossaryBlockId(null)}
+              >
+                キャンセル
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary btn-sm"
+                disabled={quickGlossaryBusy || anyJobActive}
+              >
+                {quickGlossaryBusy ? "処理中..." : "登録してこの段落を再翻訳"}
+              </button>
+            </div>
+          </form>
+        )}
+
         {isRetransOpen && (
           <form
             className="block-retranslate-bar"
@@ -643,7 +938,11 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
     return <MathText text={block.source_en} />;
   }
 
-  function renderBlock(block: DocumentBlock) {
+  function renderBlock(
+    block: DocumentBlock,
+    searchMatchedIds: Set<string>,
+    activeSearchId: string | null,
+  ) {
     if (block.id === "b_front") {
       return (
         <details
@@ -674,14 +973,21 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
     const pinned =
       editingNoteBlockId === block.id ||
       retransBlockId === block.id ||
+      quickGlossaryBlockId === block.id ||
       trackedBlockJob?.blockId === block.id;
+    const searchCls =
+      activeSearchId === block.id
+        ? "search-match-active"
+        : searchMatchedIds.has(block.id)
+          ? "search-match"
+          : "";
 
     if (block.kind === "heading") {
       const HeadingTag =
         block.level && block.level >= 3 ? "h4" : block.level === 2 ? "h3" : "h2";
       return (
         <section
-          className={`reader-block reader-block-heading ${pinned ? "tools-pinned" : ""}`}
+          className={`reader-block reader-block-heading ${pinned ? "tools-pinned" : ""} ${searchCls}`}
           id={block.id}
           data-highlight={hlAttr}
         >
@@ -705,13 +1011,32 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
     }
 
     if (block.kind === "formula") {
+      const safeFormulaImg =
+        block.image_path &&
+        /^[a-zA-Z0-9._-]+$/.test(block.image_path) &&
+        !block.image_path.includes("..")
+          ? `/api/papers/${encodeURIComponent(paperId)}/assets/${encodeURIComponent(block.image_path)}`
+          : null;
       return (
         <div
-          className={`reader-block block-formula-card ${pinned ? "tools-pinned" : ""}`}
+          className={`reader-block block-formula-card ${pinned ? "tools-pinned" : ""} ${searchCls}`}
           id={block.id}
           data-highlight={hlAttr}
         >
-          <FormulaBlock latex={block.latex ?? block.source_en} />
+          {safeFormulaImg ? (
+            <img
+              className="formula-crop-img"
+              src={safeFormulaImg}
+              alt={`数式 p.${block.page}`}
+              loading="lazy"
+            />
+          ) : block.latex ? (
+            <FormulaBlock latex={block.latex} />
+          ) : (
+            <pre className="formula-fallback-text">
+              <code>{block.source_en}</code>
+            </pre>
+          )}
           {renderBlockToolsAndNote(block, false)}
         </div>
       );
@@ -720,7 +1045,7 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
     if (block.kind === "code") {
       return (
         <div
-          className={`reader-block block-code-card ${pinned ? "tools-pinned" : ""}`}
+          className={`reader-block block-code-card ${pinned ? "tools-pinned" : ""} ${searchCls}`}
           id={block.id}
           data-highlight={hlAttr}
         >
@@ -738,7 +1063,7 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
 
     return (
       <div
-        className={`reader-block ${pinned ? "tools-pinned" : ""}`}
+        className={`reader-block ${pinned ? "tools-pinned" : ""} ${searchCls}`}
         id={block.id}
         data-highlight={hlAttr}
       >
@@ -907,6 +1232,45 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
   const pdfBaseUrl = `/api/papers/${encodeURIComponent(paperId)}/pdf`;
   const maxPdfPage = Math.max(1, doc.metadata.page_count || 1);
 
+  const annotatedBlockCount = bodyBlocks.filter((b) => {
+    const ann = annotationMap.get(b.id);
+    return Boolean(ann && (ann.color !== "none" || ann.noteMd.trim()));
+  }).length;
+  const visibleBodyBlocks = annotationsOnly
+    ? bodyBlocks.filter((b) => {
+        const ann = annotationMap.get(b.id);
+        return Boolean(ann && (ann.color !== "none" || ann.noteMd.trim()));
+      })
+    : bodyBlocks;
+
+  const trimmedSearch = searchQuery.trim().toLowerCase();
+  const matchedBlockIdsList: string[] = [];
+  if (trimmedSearch) {
+    for (const b of visibleBodyBlocks) {
+      const noteText = annotationMap.get(b.id)?.noteMd ?? "";
+      const hay = `${b.source_en}\n${b.target_ja}\n${noteText}`.toLowerCase();
+      if (hay.includes(trimmedSearch)) {
+        matchedBlockIdsList.push(b.id);
+      }
+    }
+  }
+  const searchMatchedIds = new Set(matchedBlockIdsList);
+  const clampedMatchIdx =
+    matchedBlockIdsList.length > 0 ? activeMatchIdx % matchedBlockIdsList.length : 0;
+  const activeSearchId =
+    matchedBlockIdsList.length > 0 ? (matchedBlockIdsList[clampedMatchIdx] ?? null) : null;
+
+  function stepSearchMatch(delta: number) {
+    if (matchedBlockIdsList.length === 0) return;
+    const nextIdx =
+      (clampedMatchIdx + delta + matchedBlockIdsList.length) % matchedBlockIdsList.length;
+    setActiveMatchIdx(nextIdx);
+    const nextId = matchedBlockIdsList[nextIdx];
+    if (nextId) {
+      document.getElementById(nextId)?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }
+
   return (
     <div className={`reader-shell ${pdfDrawerPage !== null ? "pdf-drawer-open" : ""}`}>
       <header className="reader-toolbar">
@@ -997,6 +1361,30 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
 
             <button
               type="button"
+              className={`toggle-pill ${searchOpen ? "active" : ""}`}
+              aria-pressed={searchOpen}
+              onClick={() => {
+                setSearchOpen((curr) => {
+                  const next = !curr;
+                  if (next) window.setTimeout(() => searchInputRef.current?.focus(), 0);
+                  return next;
+                });
+              }}
+            >
+              検索
+            </button>
+
+            <button
+              type="button"
+              className={`toggle-pill ${annotationsOnly ? "active" : ""}`}
+              aria-pressed={annotationsOnly}
+              onClick={() => setAnnotationsOnly((curr) => !curr)}
+            >
+              注釈のみ{annotatedBlockCount > 0 ? ` (${annotatedBlockCount})` : ""}
+            </button>
+
+            <button
+              type="button"
               className={`toggle-pill ${showAnnotations ? "active" : ""}`}
               aria-pressed={showAnnotations}
               onClick={() => updatePref("showAnnotations", !showAnnotations)}
@@ -1013,27 +1401,92 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
               元PDF
             </button>
 
-            {!isPartial && (
-              <div className="reader-export-inline">
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={exporting}
-                  onClick={() => {
-                    void handleExportHtml();
-                  }}
-                >
-                  {exporting ? "出力中..." : "HTML出力"}
-                </button>
-                <label className="export-notes-check">
-                  <input
-                    type="checkbox"
-                    checked={includeNotesOnExport}
-                    onChange={(e) => updatePref("includeNotesOnExport", e.target.checked)}
-                  />
-                  メモ含む
-                </label>
-              </div>
+            <div className="export-menu-wrap" ref={exportMenuRef}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-expanded={exportMenuOpen}
+                disabled={exporting}
+                onClick={() => setExportMenuOpen((curr) => !curr)}
+              >
+                {exporting ? "出力中..." : "出力 / コピー ▾"}
+              </button>
+              {exportMenuOpen && (
+                <div className="export-menu-popover" role="menu">
+                  <button
+                    type="button"
+                    className="export-menu-item"
+                    role="menuitem"
+                    disabled={isPartial}
+                    onClick={() => {
+                      void handleExportHtml();
+                    }}
+                  >
+                    オフラインHTMLをダウンロード
+                  </button>
+                  <button
+                    type="button"
+                    className="export-menu-item"
+                    role="menuitem"
+                    disabled={isPartial}
+                    onClick={() => {
+                      void handleExportMarkdown("full");
+                    }}
+                  >
+                    Markdown保存（対訳全文）
+                  </button>
+                  <button
+                    type="button"
+                    className="export-menu-item"
+                    role="menuitem"
+                    disabled={isPartial}
+                    onClick={() => {
+                      void handleExportMarkdown("notes");
+                    }}
+                  >
+                    Markdown保存（ハイライト・メモ）
+                  </button>
+                  <label
+                    className="export-notes-check"
+                    style={{ padding: "0.25rem 0.6rem" }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={includeNotesOnExport}
+                      onChange={(e) => updatePref("includeNotesOnExport", e.target.checked)}
+                    />
+                    全文出力にメモを含める
+                  </label>
+                  <hr className="export-menu-sep" />
+                  <button
+                    type="button"
+                    className="export-menu-item"
+                    role="menuitem"
+                    disabled={isPartial}
+                    onClick={() => {
+                      void handleCopyMarkdownNotes();
+                    }}
+                  >
+                    メモ抜粋Markdownをコピー
+                  </button>
+                  <button
+                    type="button"
+                    className="export-menu-item"
+                    role="menuitem"
+                    onClick={() => {
+                      void handleCopyBibtex();
+                    }}
+                  >
+                    BibTeXをコピー
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {copyNotice && (
+              <span className="copy-notice-pill" role="status">
+                {copyNotice}
+              </span>
             )}
 
             {isOwner && !isPartial && (
@@ -1076,6 +1529,77 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
         )}
 
         <main className="reader-main">
+          {searchOpen && (
+            <div className="reader-search-bar" role="search">
+              <input
+                ref={searchInputRef}
+                className="input"
+                type="search"
+                aria-label="本文内キーワード検索"
+                placeholder="英文・訳文・研究メモを検索（Enterで次へ / Shift+Enterで前へ）"
+                value={searchQuery}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setActiveMatchIdx(0);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    stepSearchMatch(e.shiftKey ? -1 : 1);
+                  }
+                }}
+              />
+              <span className="reader-search-count">
+                {trimmedSearch
+                  ? matchedBlockIdsList.length > 0
+                    ? `${clampedMatchIdx + 1} / ${matchedBlockIdsList.length}`
+                    : "0 件"
+                  : ""}
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-label="前の一致"
+                disabled={matchedBlockIdsList.length === 0}
+                onClick={() => stepSearchMatch(-1)}
+              >
+                ↑
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-label="次の一致"
+                disabled={matchedBlockIdsList.length === 0}
+                onClick={() => stepSearchMatch(1)}
+              >
+                ↓
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setSearchQuery("");
+                  setSearchOpen(false);
+                }}
+              >
+                閉じる
+              </button>
+            </div>
+          )}
+
+          {annotationsOnly && (
+            <div className="progressive-banner" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.75rem" }}>
+              <span>注釈付きブロックのみ表示中（{visibleBodyBlocks.length} 件）</span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setAnnotationsOnly(false)}
+              >
+                すべて表示
+              </button>
+            </div>
+          )}
+
           {isPartial && (
             <div className="progressive-banner" role="status" aria-live="polite">
               要旨・導入から先行閲覧中です。残りのセクション・図表をバックグラウンドで並列翻訳中（自動更新）...
@@ -1113,7 +1637,7 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
             )}
           </header>
 
-          {(doc.metadata.abstract_en || doc.metadata.abstract_ja) && (
+          {!annotationsOnly && (doc.metadata.abstract_en || doc.metadata.abstract_ja) && (
             <section className="reader-abstract">
               <div className="reader-abstract-tag">ABSTRACT / 要旨</div>
               <div className={`pair-grid ${layout === "interleaved" ? "interleaved" : ""} ${langMode !== "both" ? "single" : ""}`}>
@@ -1141,40 +1665,49 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
             </section>
           )}
 
-          {bodyBlocks.map((block) => (
+          {annotationsOnly && visibleBodyBlocks.length === 0 && (
+            <div className="empty-state">
+              <h3>ハイライト・メモが保存された段落はありません</h3>
+              <p>各段落のツールバーからハイライト色や研究メモを追加すると、ここに絞り込めます。</p>
+            </div>
+          )}
+
+          {visibleBodyBlocks.map((block) => (
             <Fragment key={block.id}>
-              {renderBlock(block)}
-              {(placement.afterBlock.get(block.id) ?? []).map((asset) => {
-                const hint =
-                  figureMode === "anchored" && asset.first_mention_block_id === block.id
-                    ? "言及箇所の直下に配置"
-                    : "元の出現順";
-                return (
-                  <FigureCard
-                    key={asset.id}
-                    paperId={paperId}
-                    asset={asset}
-                    langMode={langMode}
-                    originHint={hint}
-                    onInspect={setModalAsset}
-                  />
-                );
-              })}
+              {renderBlock(block, searchMatchedIds, activeSearchId)}
+              {!annotationsOnly &&
+                (placement.afterBlock.get(block.id) ?? []).map((asset) => {
+                  const hint =
+                    figureMode === "anchored" && asset.first_mention_block_id === block.id
+                      ? "言及箇所の直下に配置"
+                      : "元の出現順";
+                  return (
+                    <FigureCard
+                      key={asset.id}
+                      paperId={paperId}
+                      asset={asset}
+                      langMode={langMode}
+                      originHint={hint}
+                      onInspect={setModalAsset}
+                    />
+                  );
+                })}
             </Fragment>
           ))}
 
-          {placement.trailing.map((asset) => (
-            <FigureCard
-              key={`trail-${asset.id}`}
-              paperId={paperId}
-              asset={asset}
-              langMode={langMode}
-              originHint="末尾に配置"
-              onInspect={setModalAsset}
-            />
-          ))}
+          {!annotationsOnly &&
+            placement.trailing.map((asset) => (
+              <FigureCard
+                key={`trail-${asset.id}`}
+                paperId={paperId}
+                asset={asset}
+                langMode={langMode}
+                originHint="末尾に配置"
+                onInspect={setModalAsset}
+              />
+            ))}
 
-          {refBlocks.length > 0 && (
+          {!annotationsOnly && refBlocks.length > 0 && (
             <details className="references-box" id="references">
               <summary>
                 References（原文・翻訳対象外 / {refBlocks.length} 件）

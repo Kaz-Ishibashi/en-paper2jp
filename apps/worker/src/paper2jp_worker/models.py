@@ -60,6 +60,7 @@ class DocumentBlock(BaseModel):
     source_en: str
     target_ja: str = ""
     latex: str | None = None
+    image_path: str | None = None
     skip_translation: bool = False
     mentions: list[AssetMention] = Field(default_factory=list)
 

@@ -9,18 +9,21 @@ describe("router", () => {
       q: "",
       tag: "",
       fav: false,
+      page: 1,
     });
-    expect(buildRouteUrl({ kind: "library", scope: "mine", q: "", tag: "", fav: false })).toBe("/");
+    expect(buildRouteUrl({ kind: "library", scope: "mine", q: "", tag: "", fav: false, page: 1 })).toBe("/");
 
-    const filtered = parseRoute("/", "?scope=lab&q=ftd&tag=ml&fav=true");
+    const filtered = parseRoute("/", "?scope=lab&q=ftd&tag=ml&fav=true&page=3");
     expect(filtered).toEqual({
       kind: "library",
       scope: "lab",
       q: "ftd",
       tag: "ml",
       fav: true,
+      page: 3,
     });
-    expect(buildRouteUrl(filtered)).toBe("/?scope=lab&q=ftd&tag=ml&fav=true");
+    expect(buildRouteUrl(filtered)).toBe("/?scope=lab&q=ftd&tag=ml&fav=true&page=3");
+    expect(parseRoute("/", "?page=0")).toMatchObject({ page: 1 });
   });
 
   it("parses and builds glossary routes", () => {

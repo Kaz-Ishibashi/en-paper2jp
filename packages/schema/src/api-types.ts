@@ -74,6 +74,19 @@ export const CreatePresetGlossaryInputSchema = z.object({
   preset: z.enum(["stem_ai", "medical_clinical"]),
 });
 
+export const ImportGlossaryInputSchema = z.object({
+  content: z.string().min(1, "インポート内容を入力してください").max(512 * 1024),
+  format: z.enum(["auto", "csv", "tsv"]).optional().default("auto"),
+});
+
+export const BibtexResponseSchema = z.object({
+  bibtex: z.string(),
+  citeKey: z.string(),
+  doi: z.string().nullable(),
+  arxivId: z.string().nullable(),
+});
+export type BibtexResponse = z.infer<typeof BibtexResponseSchema>;
+
 export const GlossaryEntrySchema = z.object({
   id: z.string().uuid(),
   glossaryId: z.string().uuid(),

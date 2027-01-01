@@ -29,6 +29,43 @@ ABSTRACT_HEADING_RE = re.compile(r"^(?:\d+\.?\s*)?abstract\b", re.IGNORECASE)
 CONTAINER_HEADING_RE = re.compile(r"^(tables?|figures?)$", re.IGNORECASE)
 
 
+def _looks_garbled_formula(text: str) -> bool:
+    """Return True when extracted formula text is empty or contains placeholder/garbled chars."""
+    stripped = text.strip()
+    if not stripped:
+        return True
+    if "formula-not-decoded" in stripped.lower():
+        return True
+    if "\ufffd" in stripped:
+        return True
+    return any(0xE000 <= ord(ch) <= 0xF8FF for ch in stripped)
+
+
+def detect_needs_ocr(
+    pdf_path: Path,
+    *,
+    sample_pages: int = 5,
+    min_chars_per_page: int = 60,
+) -> bool:
+    """Lightweight pypdf check to auto-enable OCR on scanned or image-only PDFs."""
+    try:
+        from pypdf import PdfReader
+
+        reader = PdfReader(str(pdf_path))
+        total_pages = len(reader.pages)
+        if total_pages == 0:
+            return False
+        limit = min(total_pages, max(1, sample_pages))
+        total_chars = 0
+        for idx in range(limit):
+            extracted = reader.pages[idx].extract_text() or ""
+            total_chars += len("".join(extracted.split()))
+        mean_chars = total_chars / float(limit)
+        return mean_chars < min_chars_per_page
+    except Exception:
+        return False
+
+
 def _extract_page_no(item: Any) -> int:
     prov = getattr(item, "prov", None)
     if prov and isinstance(prov, list) and len(prov) > 0:
@@ -259,6 +296,7 @@ def convert_docling_document(doc: Any, asset_output_dir: Path) -> ParsedDocument
     ) = None
     fig_counter = 0
     tab_counter = 0
+    formula_counter = 0
     front_matter_lines: list[str] = []
     front_matter_flushed = False
 
@@ -425,6 +463,83 @@ def convert_docling_document(doc: Any, asset_output_dir: Path) -> ParsedDocument
             last_picture_meta = None
             continue
 
+        # Handle FormulaItem before empty-text skip so garbled/empty formulas can crop PNGs.
+        if cls_name == "FormulaItem" or label_val == "formula":
+            formula_text = _item_text(item)
+            if _looks_garbled_formula(formula_text):
+                f_img: Image.Image | None = None
+                get_f_image = getattr(item, "get_image", None)
+                if callable(get_f_image):
+                    try:
+                        f_img = get_f_image(doc)
+                    except Exception:
+                        f_img = None
+                if f_img is None:
+                    pages_dict = getattr(doc, "pages", None)
+                    page_obj = pages_dict.get(page) if isinstance(pages_dict, dict) else None
+                    page_img_obj = (
+                        getattr(page_obj, "image", None) if page_obj is not None else None
+                    )
+                    pil_page = getattr(page_img_obj, "pil_image", None)
+                    bbox = _extract_bbox(item)
+                    if pil_page is not None and bbox is not None:
+                        try:
+                            left, right = sorted((bbox[0], bbox[2]))
+                            low, high = sorted((bbox[1], bbox[3]))
+                            if right > left and high > low:
+                                f_img = pil_page.crop((int(left), int(low), int(right), int(high)))
+                        except Exception:
+                            f_img = None
+                if f_img is not None:
+                    formula_counter += 1
+                    f_name = f"formula_{formula_counter}.png"
+                    _save_optimized_png(f_img, asset_output_dir / f_name)
+                    block_id = f"b_{len(blocks) + 1:04d}"
+                    blocks.append(
+                        DocumentBlock(
+                            id=block_id,
+                            order=len(blocks),
+                            kind="formula",
+                            page=page,
+                            source_en=formula_text or f"[Formula p.{page}]",
+                            latex=None,
+                            image_path=f_name,
+                            skip_translation=True,
+                        )
+                    )
+                    last_block_id = block_id
+                elif formula_text:
+                    block_id = f"b_{len(blocks) + 1:04d}"
+                    blocks.append(
+                        DocumentBlock(
+                            id=block_id,
+                            order=len(blocks),
+                            kind="formula",
+                            page=page,
+                            source_en=formula_text,
+                            latex=None,
+                            skip_translation=True,
+                        )
+                    )
+                    last_block_id = block_id
+                continue
+
+            block_id = f"b_{len(blocks) + 1:04d}"
+            blocks.append(
+                DocumentBlock(
+                    id=block_id,
+                    order=len(blocks),
+                    kind="formula",
+                    page=page,
+                    source_en=formula_text,
+                    latex=formula_text,
+                    image_path=None,
+                    skip_translation=True,
+                )
+            )
+            last_block_id = block_id
+            continue
+
         # Detached caption items already consumed above (or belonging to tables/figures)
         if label_val == "caption":
             continue
@@ -470,25 +585,6 @@ def convert_docling_document(doc: Any, asset_output_dir: Path) -> ParsedDocument
                     level=heading_level,
                     page=page,
                     source_en=text,
-                )
-            )
-            last_block_id = block_id
-            continue
-
-        if cls_name == "FormulaItem" or label_val == "formula":
-            # When formula enrichment is disabled or fails, skip empty placeholders
-            if not text:
-                continue
-            block_id = f"b_{len(blocks) + 1:04d}"
-            blocks.append(
-                DocumentBlock(
-                    id=block_id,
-                    order=len(blocks),
-                    kind="formula",
-                    page=page,
-                    source_en=text,
-                    latex=text,
-                    skip_translation=True,
                 )
             )
             last_block_id = block_id
@@ -577,6 +673,7 @@ class DoclingPdfParser:
         self,
         device: str = "auto",
         do_ocr: bool = False,
+        auto_ocr: bool = True,
         formula_enrichment: bool = False,
         images_scale: float = 1.5,
         table_mode: str = "fast",
@@ -590,6 +687,7 @@ class DoclingPdfParser:
     ) -> None:
         self.device = device
         self.do_ocr = do_ocr
+        self.auto_ocr = auto_ocr
         self.formula_enrichment = formula_enrichment
         self.images_scale = images_scale
         self.table_mode = table_mode
@@ -601,10 +699,13 @@ class DoclingPdfParser:
         self.max_pages = max_pages
         self.timeout_sec = timeout_sec
         self._converter: Any | None = None
+        self._ocr_converter: Any | None = None
 
-    def _get_converter(self) -> Any:
-        if self._converter is not None:
-            return self._converter
+    def _get_converter(self, do_ocr: bool | None = None) -> Any:
+        use_ocr = self.do_ocr if do_ocr is None else do_ocr
+        cached = self._ocr_converter if use_ocr else self._converter
+        if cached is not None:
+            return cached
         import logging
         import os
 
@@ -634,7 +735,7 @@ class DoclingPdfParser:
             "generate_page_images": False,
             "generate_picture_images": True,
             "images_scale": self.images_scale,
-            "do_ocr": self.do_ocr,
+            "do_ocr": use_ocr,
             "accelerator_options": AcceleratorOptions(device=self.device, num_threads=threads),
         }
 
@@ -672,18 +773,31 @@ class DoclingPdfParser:
                     "PyPdfiumDocumentBackend unavailable; falling back to default Docling backend."
                 )
 
-        self._converter = DocumentConverter(
+        converter = DocumentConverter(
             format_options={
                 InputFormat.PDF: PdfFormatOption(**format_option_kwargs),
             }
         )
-        return self._converter
+        if use_ocr:
+            self._ocr_converter = converter
+        else:
+            self._converter = converter
+        return converter
 
     def parse(self, pdf_path: Path, asset_output_dir: Path) -> ParsedDocument:
         import gc
         import inspect
+        import logging
 
-        converter = self._get_converter()
+        use_ocr = self.do_ocr
+        if not use_ocr and self.auto_ocr and detect_needs_ocr(pdf_path):
+            logging.getLogger("paper2jp-worker").info(
+                "Low embedded text density detected in %s; auto-enabling Docling OCR.",
+                pdf_path.name,
+            )
+            use_ocr = True
+
+        converter = self._get_converter(do_ocr=use_ocr)
         convert_kwargs: dict[str, Any] = {}
         try:
             sig = inspect.signature(converter.convert)

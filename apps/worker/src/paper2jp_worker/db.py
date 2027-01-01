@@ -249,24 +249,63 @@ def paper_exists(conn: psycopg.Connection[Any], paper_id: str) -> bool:
     return found
 
 
+def build_paper_search_text(doc_ir: Any, max_chars: int = 120_000) -> str:
+    """Build flattened searchable text covering EN/JP title, abstract, body, and captions."""
+    parts: list[str] = []
+    meta = doc_ir.metadata
+    for val in (meta.title_en, meta.title_ja, meta.abstract_en, meta.abstract_ja):
+        if val and val.strip():
+            parts.append(val)
+    for b in doc_ir.blocks:
+        if b.kind == "reference":
+            continue
+        if b.source_en and b.source_en.strip():
+            parts.append(b.source_en)
+        if b.target_ja and b.target_ja.strip() and b.target_ja != b.source_en:
+            parts.append(b.target_ja)
+    for a in doc_ir.assets:
+        if a.caption_en and a.caption_en.strip():
+            parts.append(a.caption_en)
+        if a.caption_ja and a.caption_ja.strip() and a.caption_ja != a.caption_en:
+            parts.append(a.caption_ja)
+    collapsed = " ".join(" ".join(parts).split())
+    return collapsed[:max_chars]
+
+
 def mark_partial_ready(
     conn: psycopg.Connection[Any],
     paper_id: str,
     ir_storage_key: str,
     page_count: int,
+    *,
+    search_text: str | None = None,
 ) -> bool:
     with conn.cursor() as cur:
-        cur.execute(
-            """
-            UPDATE papers
-            SET ir_storage_key = %s,
-                page_count = GREATEST(page_count, %s),
-                partial_ready = true,
-                updated_at = NOW()
-            WHERE id = %s
-            """,
-            (ir_storage_key, page_count, paper_id),
-        )
+        if search_text is not None:
+            cur.execute(
+                """
+                UPDATE papers
+                SET ir_storage_key = %s,
+                    page_count = GREATEST(page_count, %s),
+                    partial_ready = true,
+                    search_text = %s,
+                    updated_at = NOW()
+                WHERE id = %s
+                """,
+                (ir_storage_key, page_count, search_text, paper_id),
+            )
+        else:
+            cur.execute(
+                """
+                UPDATE papers
+                SET ir_storage_key = %s,
+                    page_count = GREATEST(page_count, %s),
+                    partial_ready = true,
+                    updated_at = NOW()
+                WHERE id = %s
+                """,
+                (ir_storage_key, page_count, paper_id),
+            )
         updated = cur.rowcount > 0
     conn.commit()
     return updated
@@ -324,6 +363,7 @@ def mark_job_completed(
     title: str | None = None,
     *,
     job_type: JobType = "full",
+    search_text: str | None = None,
 ) -> None:
     with conn.cursor() as cur:
         cur.execute(
@@ -341,14 +381,25 @@ def mark_job_completed(
             (job_id,),
         )
         if job_type == "block":
-            cur.execute(
-                """
-                UPDATE papers
-                SET updated_at = NOW()
-                WHERE id = %s
-                """,
-                (paper_id,),
-            )
+            if search_text is not None:
+                cur.execute(
+                    """
+                    UPDATE papers
+                    SET search_text = %s,
+                        updated_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (search_text, paper_id),
+                )
+            else:
+                cur.execute(
+                    """
+                    UPDATE papers
+                    SET updated_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (paper_id,),
+                )
         elif title and title.strip():
             cur.execute(
                 """
@@ -358,11 +409,12 @@ def mark_job_completed(
                     ir_storage_key = %s,
                     page_count = %s,
                     title = %s,
+                    search_text = COALESCE(%s, search_text),
                     error_message = NULL,
                     updated_at = NOW()
                 WHERE id = %s
                 """,
-                (ir_storage_key, page_count, title.strip()[:300], paper_id),
+                (ir_storage_key, page_count, title.strip()[:300], search_text, paper_id),
             )
         else:
             cur.execute(
@@ -372,12 +424,84 @@ def mark_job_completed(
                     partial_ready = true,
                     ir_storage_key = %s,
                     page_count = %s,
+                    search_text = COALESCE(%s, search_text),
                     error_message = NULL,
                     updated_at = NOW()
                 WHERE id = %s
                 """,
-                (ir_storage_key, page_count, paper_id),
+                (ir_storage_key, page_count, search_text, paper_id),
             )
+    conn.commit()
+
+
+def load_translation_memory(
+    conn: psycopg.Connection[Any],
+    paper_id: str,
+    translation_style: str,
+    model_name: str,
+) -> dict[tuple[str, str], str]:
+    """Load persisted translation units for resuming interrupted jobs."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT unit_hash, glossary_hash, target_text
+            FROM translation_memory
+            WHERE paper_id = %s
+              AND translation_style = %s
+              AND model_name = %s
+            """,
+            (paper_id, translation_style, model_name),
+        )
+        rows = cur.fetchall()
+    conn.commit()
+    return {(str(u_hash), str(g_hash)): str(target) for u_hash, g_hash, target in rows}
+
+
+def save_translation_memory_batch(
+    conn: psycopg.Connection[Any],
+    paper_id: str,
+    translation_style: str,
+    model_name: str,
+    entries: list[tuple[str, str, str, str]],
+) -> None:
+    """Upsert completed translation units; raise JobCancelledError if paper was deleted."""
+    if not entries:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO translation_memory (
+                  paper_id,
+                  unit_hash,
+                  translation_style,
+                  glossary_hash,
+                  model_name,
+                  source_text,
+                  target_text,
+                  created_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (paper_id, unit_hash, translation_style, glossary_hash, model_name)
+                DO UPDATE SET
+                  target_text = EXCLUDED.target_text,
+                  created_at = NOW()
+                """,
+                [
+                    (paper_id, u_hash, translation_style, g_hash, model_name, src, tgt)
+                    for u_hash, g_hash, src, tgt in entries
+                ],
+            )
+        conn.commit()
+    except psycopg.errors.ForeignKeyViolation as exc:
+        conn.rollback()
+        raise JobCancelledError(f"Paper {paper_id} deleted during TM persist") from exc
+
+
+def clear_translation_memory(conn: psycopg.Connection[Any], paper_id: str) -> None:
+    """Delete persisted translation memory rows for a paper (used on force_reparse)."""
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM translation_memory WHERE paper_id = %s", (paper_id,))
     conn.commit()
 
 

@@ -5,12 +5,17 @@ import {
   CreateGlossaryEntryInputSchema,
   CreateGlossaryInputSchema,
   CreatePresetGlossaryInputSchema,
+  ImportGlossaryInputSchema,
   UpdateGlossaryInputSchema,
   type GlossaryDomain,
   type Visibility,
 } from "@en-paper2jp/schema";
 import { requireAuth, type AppBindings } from "../auth/middleware.js";
 import { glossaries, glossaryEntries, users } from "../db/schema.js";
+import {
+  parseGlossaryDelimited,
+  serializeGlossaryDelimited,
+} from "../lib/glossary-csv.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -505,4 +510,163 @@ export const glossaryRoutes = new Hono<AppBindings>()
       return c.json({ error: "用語が見つかりません" }, 404);
     }
     return c.json({ ok: true });
-  });
+  })
+  .get("/:id/export", async (c) => {
+    const db = c.get("db");
+    const user = c.get("user");
+    const glossaryId = c.req.param("id");
+    if (!UUID_RE.test(glossaryId)) {
+      return c.json({ error: "用語集が見つかりません" }, 404);
+    }
+    const format: "csv" | "tsv" = c.req.query("format") === "tsv" ? "tsv" : "csv";
+
+    const parentRows = await db
+      .select({
+        id: glossaries.id,
+        name: glossaries.name,
+        userId: glossaries.userId,
+        visibility: glossaries.visibility,
+      })
+      .from(glossaries)
+      .where(eq(glossaries.id, glossaryId))
+      .limit(1);
+    const parent = parentRows[0];
+    if (!parent || !canReadGlossary(parent, user.id)) {
+      return c.json({ error: "用語集が見つかりません" }, 404);
+    }
+
+    const entries = await db
+      .select({
+        sourceTerm: glossaryEntries.sourceTerm,
+        targetTerm: glossaryEntries.targetTerm,
+        note: glossaryEntries.note,
+      })
+      .from(glossaryEntries)
+      .where(eq(glossaryEntries.glossaryId, glossaryId))
+      .orderBy(asc(glossaryEntries.sourceTerm));
+
+    const body = serializeGlossaryDelimited(entries, format);
+    const safeName =
+      parent.name
+        .normalize("NFKD")
+        .replace(/[^\x20-\x7E]/g, "")
+        .replace(/[^a-zA-Z0-9._-]+/g, "_")
+        .replace(/^_+|_+$/g, "")
+        .slice(0, 60) || "glossary";
+    const mime =
+      format === "tsv"
+        ? "text/tab-separated-values; charset=utf-8"
+        : "text/csv; charset=utf-8";
+
+    return new Response(body, {
+      headers: {
+        "Content-Type": mime,
+        "Content-Disposition": `attachment; filename="${safeName}.${format}"`,
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  })
+  .post(
+    "/:id/import",
+    zValidator("json", ImportGlossaryInputSchema),
+    async (c) => {
+      const db = c.get("db");
+      const user = c.get("user");
+      const glossaryId = c.req.param("id");
+      if (!UUID_RE.test(glossaryId)) {
+        return c.json({ error: "用語集が見つかりません" }, 404);
+      }
+      const input = c.req.valid("json");
+      const parsed = parseGlossaryDelimited(input.content, input.format);
+
+      const result = await db.transaction(async (tx) => {
+        const parentRows = await tx
+          .select({ userId: glossaries.userId, visibility: glossaries.visibility })
+          .from(glossaries)
+          .where(eq(glossaries.id, glossaryId))
+          .for("update")
+          .limit(1);
+        const parent = parentRows[0];
+        if (!parent || !canReadGlossary(parent, user.id)) {
+          return { kind: "not_found" as const };
+        }
+        if (parent.userId !== user.id) {
+          return { kind: "forbidden" as const };
+        }
+        if (parsed.entries.length === 0) {
+          return { kind: "empty" as const };
+        }
+
+        const existingRows = await tx
+          .select({ sourceTerm: glossaryEntries.sourceTerm })
+          .from(glossaryEntries)
+          .where(eq(glossaryEntries.glossaryId, glossaryId));
+        const existingSet = new Set(existingRows.map((r) => r.sourceTerm));
+
+        let imported = 0;
+        let updated = 0;
+        for (const item of parsed.entries) {
+          if (existingSet.has(item.sourceTerm)) {
+            updated += 1;
+          } else {
+            imported += 1;
+          }
+        }
+        if (existingSet.size + imported > 1000) {
+          return { kind: "limit" as const };
+        }
+
+        await tx
+          .insert(glossaryEntries)
+          .values(
+            parsed.entries.map((item) => ({
+              glossaryId,
+              sourceTerm: item.sourceTerm,
+              targetTerm: item.targetTerm,
+              note: item.note,
+            })),
+          )
+          .onConflictDoUpdate({
+            target: [glossaryEntries.glossaryId, glossaryEntries.sourceTerm],
+            set: {
+              targetTerm: sql`excluded.target_term`,
+              note: sql`excluded.note`,
+            },
+          });
+
+        await tx
+          .update(glossaries)
+          .set({ updatedAt: new Date() })
+          .where(eq(glossaries.id, glossaryId));
+
+        return {
+          kind: "ok" as const,
+          imported,
+          updated,
+          skipped: parsed.skipped,
+          totalEntries: existingSet.size + imported,
+        };
+      });
+
+      if (result.kind === "not_found") {
+        return c.json({ error: "用語集が見つかりません" }, 404);
+      }
+      if (result.kind === "forbidden") {
+        return c.json({ error: "この操作は所有者のみ実行できます" }, 403);
+      }
+      if (result.kind === "empty") {
+        return c.json({ error: "インポート可能な有効行がありません" }, 400);
+      }
+      if (result.kind === "limit") {
+        return c.json({ error: "1つの用語集に登録できる用語は1000件までです" }, 400);
+      }
+
+      return c.json({
+        imported: result.imported,
+        updated: result.updated,
+        skipped: result.skipped,
+        totalEntries: result.totalEntries,
+      });
+    },
+  );

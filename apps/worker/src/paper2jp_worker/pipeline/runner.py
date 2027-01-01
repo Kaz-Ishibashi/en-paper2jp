@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import threading
@@ -32,15 +33,31 @@ from paper2jp_worker.pipeline.reference_linker import link_asset_references
 from paper2jp_worker.translator import Translator
 from paper2jp_worker.translator.llamacpp_plamo import LlamaCppPlamoTranslator
 from paper2jp_worker.translator.mock_translator import MockTranslator
+from paper2jp_worker.translator.pfml3 import filter_relevant_glossary
 from paper2jp_worker.translator.vllm_plamo import VllmPlamoTranslator
 
 logger = logging.getLogger("paper2jp-worker")
 ProgressCallback = Callable[[str, int, int, str], None]
 PartialIrCallback = Callable[[DocumentIR], None]
+TmSaveCallback = Callable[[list[tuple[str, str, str, str]]], None]
 
 SEG_TAG_RE = re.compile(r'<div\s+data-seg="(\d+)">([\s\S]*?)</div>')
 SEG_FULLMATCH_RE = re.compile(r'^\s*(?:<div\s+data-seg="\d+">[\s\S]*?</div>\s*)+$')
 SHORT_BATCH_MAX_ITEM_LEN = 280
+
+
+def compute_unit_hash(prefix: str, text: str) -> str:
+    """Stable SHA-256 key for a translation unit (block or deduplicated unique text)."""
+    return hashlib.sha256(f"{prefix}:{text.strip()}".encode("utf-8")).hexdigest()
+
+
+def compute_relevant_glossary_hash(text: str, glossary: list[GlossaryTerm]) -> str:
+    """SHA-256 digest of only the glossary terms matching `text`, for targeted TM invalidation."""
+    matched = filter_relevant_glossary(text, glossary)
+    if not matched:
+        return "none"
+    canonical = "\n".join(sorted(f"{g.source}\t{g.target}" for g in matched))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def build_parser(settings: WorkerSettings) -> PdfParser:
@@ -48,6 +65,7 @@ def build_parser(settings: WorkerSettings) -> PdfParser:
         return DoclingPdfParser(
             device=settings.docling_device,
             do_ocr=settings.docling_do_ocr,
+            auto_ocr=settings.docling_auto_ocr,
             formula_enrichment=settings.docling_formula_enrichment,
             images_scale=settings.docling_images_scale,
             table_mode=settings.docling_table_mode,
@@ -299,10 +317,47 @@ def _translate_structured_content(
     t_start: float | None = None,
     progress_cb: ProgressCallback | None = None,
     partial_ir_cb: PartialIrCallback | None = None,
+    translation_memory: dict[tuple[str, str], str] | None = None,
+    tm_save_cb: TmSaveCallback | None = None,
 ) -> DocumentIR:
     lock = threading.Lock()
     last_report_at = 0.0
     last_stage = ""
+    tm_map: dict[tuple[str, str], str] = translation_memory or {}
+    tm_buffer: list[tuple[str, str, str, str]] = []
+    tm_hits = 0
+
+    def queue_tm_entry(prefix: str, src: str, tgt: str) -> None:
+        if not tm_save_cb or not src.strip() or not tgt.strip():
+            return
+        u_hash = compute_unit_hash(prefix, src)
+        g_hash = compute_relevant_glossary_hash(src, glossary)
+        batch_to_flush: list[tuple[str, str, str, str]] | None = None
+        with lock:
+            tm_buffer.append((u_hash, g_hash, src.strip(), tgt))
+            if len(tm_buffer) >= 8:
+                batch_to_flush = list(tm_buffer)
+                tm_buffer.clear()
+        if batch_to_flush:
+            tm_save_cb(batch_to_flush)
+
+    def flush_tm() -> None:
+        if not tm_save_cb:
+            return
+        batch_to_flush: list[tuple[str, str, str, str]] | None = None
+        with lock:
+            if tm_buffer:
+                batch_to_flush = list(tm_buffer)
+                tm_buffer.clear()
+        if batch_to_flush:
+            tm_save_cb(batch_to_flush)
+
+    def lookup_tm(prefix: str, src: str) -> str | None:
+        if not tm_map or not src.strip():
+            return None
+        u_hash = compute_unit_hash(prefix, src)
+        g_hash = compute_relevant_glossary_hash(src, glossary)
+        return tm_map.get((u_hash, g_hash))
 
     def report(
         status: str,
@@ -457,19 +512,27 @@ def _translate_structured_content(
     table_header_unique: dict[tuple[str, TranslationStyle], tuple[str, str]] = {}
     table_cell_unique: dict[tuple[str, TranslationStyle], tuple[str, str]] = {}
     seen_unique: set[tuple[str, TranslationStyle]] = set()
+    preseeded_unique_hits = 0
 
     def queue_unique(
         bucket: dict[tuple[str, TranslationStyle], tuple[str, str]],
         text: str,
         ctx: str,
     ) -> None:
+        nonlocal preseeded_unique_hits, tm_hits
         stripped = text.strip()
         if not stripped:
             return
         key = (stripped, translation_style)
         if key not in seen_unique:
             seen_unique.add(key)
-            bucket[key] = (stripped, ctx)
+            cached = lookup_tm("u", stripped)
+            if cached is not None:
+                exact_cache[key] = cached
+                preseeded_unique_hits += 1
+                tm_hits += 1
+            else:
+                bucket[key] = (stripped, ctx)
 
     if title_en.strip():
         queue_unique(opening_unique, title_en, "学術論文のタイトル")
@@ -500,15 +563,9 @@ def _translate_structured_content(
 
     heading_blocks = [b for b in blocks if not b.skip_translation and b.kind == "heading"]
     non_heading_body = [b for b in blocks if not b.skip_translation and b.kind != "heading"]
-    unique_total = (
-        len(opening_unique)
-        + len(remaining_headings_unique)
-        + len(caption_unique)
-        + len(table_header_unique)
-        + len(table_cell_unique)
-    )
+    unique_total = len(seen_unique)
     total_units = max(1, unique_total + len(non_heading_body))
-    completed = 0
+    completed = preseeded_unique_hits
     max_workers = max(1, translation_concurrency)
     t_translate_start = time.perf_counter()
 
@@ -557,6 +614,7 @@ def _translate_structured_content(
             record_call(src)
             if abort_ev.is_set():
                 return
+            queue_tm_entry("u", src, ja)
             bump_progress(label)
 
         return _run
@@ -587,20 +645,35 @@ def _translate_structured_content(
                 sync_headings_from_cache()
             if abort_ev.is_set():
                 return
+            for (_key, src, _ctx), ja in zip(batch_items, translations, strict=True):
+                queue_tm_entry("u", src, ja)
             bump_progress(label, delta=len(batch_items), include_count=True)
 
         return _run
 
-    report("translating", 0, total_units, "タイトル・要旨を翻訳中...", force=True)
+    report("translating", completed, total_units, "タイトル・要旨を翻訳中...", force=True)
 
     # --- Stage 1: Title, Abstract, and first section heading (ultra-fast TTFR) ---
-    _run_batch_fail_fast(
-        [
-            (src[:30], make_unique_task(key, src, ctx, "タイトル・要旨を翻訳中..."))
-            for key, (src, ctx) in opening_unique.items()
-        ],
-        max_workers,
-    )
+    if opening_unique:
+        stage1_failed = False
+        try:
+            _run_batch_fail_fast(
+                [
+                    (src[:30], make_unique_task(key, src, ctx, "タイトル・要旨を翻訳中..."))
+                    for key, (src, ctx) in opening_unique.items()
+                ],
+                max_workers,
+            )
+        except BaseException:
+            stage1_failed = True
+            raise
+        finally:
+            try:
+                flush_tm()
+            except Exception as tm_exc:
+                if not stage1_failed:
+                    raise
+                logger.debug("TM flush during Stage 1 failure unwind skipped: %s", tm_exc)
     sync_headings_from_cache()
 
     if partial_ir_cb and (title_en.strip() or abstract_en.strip()):
@@ -626,10 +699,24 @@ def _translate_structured_content(
         sec_blocks: list[DocumentBlock],
     ) -> Callable[[threading.Event], None]:
         def _run(abort_ev: threading.Event) -> None:
+            nonlocal tm_hits
             sec_title = section_titles.get(first_section_id or "", "")
             ctx = f"{base_context}\n現在のセクション: {sec_title}" if sec_title else base_context
             first_history: list[tuple[str, str]] = []
             for b in sec_blocks:
+                if abort_ev.is_set():
+                    return
+                cached = lookup_tm(f"b:{b.id}", b.source_en)
+                if cached is not None:
+                    with lock:
+                        block_translations[b.id] = cached
+                        tm_hits += 1
+                    if b.kind == "paragraph":
+                        first_history.append((b.source_en, cached))
+                        if len(first_history) > history_window_size:
+                            first_history.pop(0)
+                    bump_progress("導入セクションを復元中", include_count=True)
+                    continue
                 ja = _translate_with_math(
                     translator,
                     b.source_en,
@@ -648,9 +735,12 @@ def _translate_structured_content(
                 record_call(b.source_en)
                 if abort_ev.is_set():
                     return
+                queue_tm_entry(f"b:{b.id}", b.source_en, ja)
                 bump_progress("導入セクションを翻訳中", include_count=True)
-            if partial_ir_cb and not abort_ev.is_set():
-                partial_ir_cb(build_current_ir())
+            if not abort_ev.is_set():
+                flush_tm()
+                if partial_ir_cb:
+                    partial_ir_cb(build_current_ir())
 
         return _run
 
@@ -659,10 +749,23 @@ def _translate_structured_content(
         sec_blocks: list[DocumentBlock],
     ) -> Callable[[threading.Event], None]:
         def _run(abort_ev: threading.Event) -> None:
+            nonlocal tm_hits
             sec_title = section_titles.get(sec_key, "")
             ctx = f"{base_context}\n現在のセクション: {sec_title}" if sec_title else base_context
             sec_history: list[tuple[str, str]] = []
             for b in sec_blocks:
+                if abort_ev.is_set():
+                    return
+                cached = lookup_tm(f"b:{b.id}", b.source_en)
+                if cached is not None:
+                    with lock:
+                        block_translations[b.id] = cached
+                        tm_hits += 1
+                    sec_history.append((b.source_en, cached))
+                    if len(sec_history) > history_window_size:
+                        sec_history.pop(0)
+                    bump_progress("本文セクションを復元中", include_count=True)
+                    continue
                 ja = _translate_with_math(
                     translator,
                     b.source_en,
@@ -680,14 +783,27 @@ def _translate_structured_content(
                 record_call(b.source_en)
                 if abort_ev.is_set():
                     return
+                queue_tm_entry(f"b:{b.id}", b.source_en, ja)
                 bump_progress("本文セクションを並列翻訳中", include_count=True)
-            if partial_ir_cb and not abort_ev.is_set():
-                partial_ir_cb(build_current_ir())
+            if not abort_ev.is_set():
+                flush_tm()
+                if partial_ir_cb:
+                    partial_ir_cb(build_current_ir())
 
         return _run
 
     def make_list_item_task(b: DocumentBlock) -> Callable[[threading.Event], None]:
         def _run(abort_ev: threading.Event) -> None:
+            nonlocal tm_hits
+            if abort_ev.is_set():
+                return
+            cached = lookup_tm(f"b:{b.id}", b.source_en)
+            if cached is not None:
+                with lock:
+                    block_translations[b.id] = cached
+                    tm_hits += 1
+                bump_progress("本文・図表を復元中", include_count=True)
+                return
             sec_title = section_titles.get(b.section_id or "", "")
             ctx = f"{base_context}\n現在のセクション: {sec_title}" if sec_title else base_context
             ja = _translate_with_math(
@@ -704,6 +820,7 @@ def _translate_structured_content(
             record_call(b.source_en)
             if abort_ev.is_set():
                 return
+            queue_tm_entry(f"b:{b.id}", b.source_en, ja)
             bump_progress("本文・図表を並列翻訳中", include_count=True)
 
         return _run
@@ -760,7 +877,19 @@ def _translate_structured_content(
             )
         )
 
-    _run_batch_fail_fast(stage2_tasks, max_workers)
+    stage2_failed = False
+    try:
+        _run_batch_fail_fast(stage2_tasks, max_workers)
+    except BaseException:
+        stage2_failed = True
+        raise
+    finally:
+        try:
+            flush_tm()
+        except Exception as tm_exc:
+            if not stage2_failed:
+                raise
+            logger.debug("TM flush during failure unwind skipped: %s", tm_exc)
     # Final sync ensures headings whose text matched another bucket are always populated.
     sync_headings_from_cache()
 
@@ -788,7 +917,7 @@ def _translate_structured_content(
     saved_duplicates = max(0, cache_hits - len(seen_unique))
     logger.info(
         "[timing] paper=%s pages=%d parse=%.2fs post=%.3fs translate=%.2fs total=%.2fs "
-        "calls=%d unique_batch=%d dedup_saved=%d skipped_blocks=%d chars=%d sections=%d",
+        "calls=%d unique_batch=%d dedup_saved=%d tm_hits=%d skipped_blocks=%d chars=%d sections=%d",
         paper_id,
         page_count,
         parse_sec,
@@ -798,6 +927,7 @@ def _translate_structured_content(
         translation_calls,
         len(seen_unique),
         saved_duplicates,
+        tm_hits,
         skipped_blocks,
         total_source_chars,
         len(section_para_groups),
@@ -819,6 +949,8 @@ def translate_document_ir(
     progress_throttle_sec: float = 1.5,
     progress_cb: ProgressCallback | None = None,
     partial_ir_cb: PartialIrCallback | None = None,
+    translation_memory: dict[tuple[str, str], str] | None = None,
+    tm_save_cb: TmSaveCallback | None = None,
 ) -> DocumentIR:
     """Re-translate an existing DocumentIR in place, preserving all block_ids and mentions."""
     return _translate_structured_content(
@@ -840,6 +972,8 @@ def translate_document_ir(
         progress_throttle_sec=progress_throttle_sec,
         progress_cb=progress_cb,
         partial_ir_cb=partial_ir_cb,
+        translation_memory=translation_memory,
+        tm_save_cb=tm_save_cb,
     )
 
 
@@ -945,6 +1079,8 @@ def run_paper_pipeline(
     progress_throttle_sec: float = 1.5,
     progress_cb: ProgressCallback | None = None,
     partial_ir_cb: PartialIrCallback | None = None,
+    translation_memory: dict[tuple[str, str], str] | None = None,
+    tm_save_cb: TmSaveCallback | None = None,
 ) -> DocumentIR:
     def report(status: str, current: int, total: int, message: str) -> None:
         if progress_cb:
@@ -989,4 +1125,6 @@ def run_paper_pipeline(
         t_start=t_start,
         progress_cb=progress_cb,
         partial_ir_cb=partial_ir_cb,
+        translation_memory=translation_memory,
+        tm_save_cb=tm_save_cb,
     )

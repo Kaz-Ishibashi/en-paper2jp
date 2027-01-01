@@ -57,6 +57,7 @@ export const DocumentBlockSchema = z.object({
   source_en: z.string(),
   target_ja: z.string(),
   latex: z.string().nullable(),
+  image_path: z.string().nullable().optional(),
   skip_translation: z.boolean(),
   mentions: z.array(AssetMentionSchema),
 });

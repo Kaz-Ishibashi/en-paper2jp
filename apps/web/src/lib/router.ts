@@ -7,6 +7,7 @@ export type AppRoute =
       q: string;
       tag: string;
       fav: boolean;
+      page?: number;
     }
   | {
       kind: "glossaries";
@@ -29,12 +30,15 @@ export function parseRoute(pathname: string, search: string): AppRoute {
   const rawScope = params.get("scope");
   const scope: ScopeFilter =
     rawScope === "lab" || rawScope === "all" ? rawScope : "mine";
+  const rawPage = Number(params.get("page") ?? "1");
+  const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
   return {
     kind: "library",
     scope,
     q: params.get("q") ?? "",
     tag: params.get("tag") ?? "",
     fav: params.get("fav") === "true",
+    page,
   };
 }
 
@@ -53,6 +57,7 @@ export function buildRouteUrl(route: AppRoute): string {
   if (route.q.trim()) p.set("q", route.q.trim());
   if (route.tag) p.set("tag", route.tag);
   if (route.fav) p.set("fav", "true");
+  if (route.page && route.page > 1) p.set("page", String(route.page));
   const qs = p.toString();
   return qs ? `/?${qs}` : "/";
 }
