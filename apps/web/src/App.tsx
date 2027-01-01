@@ -4,6 +4,7 @@ import { api, setUnauthorizedHandler } from "./api/client";
 import { AuthView } from "./components/AuthView";
 import { GlossaryView } from "./components/GlossaryView";
 import { LibraryView } from "./components/LibraryView";
+import { PasswordModal } from "./components/PasswordModal";
 import { ReaderView } from "./components/ReaderView";
 import { TopNav } from "./components/TopNav";
 import { canNavigateBackInApp, navigateTo, parseRoute, type AppRoute } from "./lib/router";
@@ -16,6 +17,7 @@ export function App() {
     parseRoute(window.location.pathname, window.location.search),
   );
   const [toast, setToast] = useState<{ text: string; paperId?: string } | null>(null);
+  const [passwordModalOpen, setPasswordModalOpen] = useState(false);
   const prevStatusRef = useRef<Map<string, string>>(new Map());
   const prevUserIdRef = useRef<string | null>(null);
 
@@ -219,6 +221,7 @@ export function App() {
             navigateTo({ kind: "library", scope: "mine", q: "", tag: "", fav: false });
           }
         }}
+        onOpenPasswordModal={() => setPasswordModalOpen(true)}
         onLogout={() => {
           void handleLogout();
         }}
@@ -236,6 +239,13 @@ export function App() {
           onNotify={(text, paperId) => setToast({ text, paperId })}
         />
       )}
+      <PasswordModal
+        open={passwordModalOpen}
+        onClose={() => setPasswordModalOpen(false)}
+        onChanged={() => {
+          setToast({ text: "パスワードを変更しました（他端末のセッションは終了されました）" });
+        }}
+      />
       {toast && (
         <div className="toast-bar" role="status" aria-live="polite">
           <span>{toast.text}</span>

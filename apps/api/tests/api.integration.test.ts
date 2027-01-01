@@ -41,6 +41,8 @@ describe.skipIf(!runIntegration)("API integration tests", () => {
       storageDir: tmpDir,
       maxUploadBytes: 10 * 1024 * 1024,
       sessionTtlDays: 14,
+      labInviteCode: "",
+      allowedEmailDomains: [],
     };
     app = createApp({
       db: conn.db,
@@ -863,6 +865,246 @@ describe.skipIf(!runIntegration)("API integration tests", () => {
     expect(statuses).toEqual([202, 409]);
 
     // Cleanup users
+    await pool.query("DELETE FROM users WHERE email IN ($1, $2)", [ownerEmail, colEmail]);
+  });
+
+  it("supports invite code & domain guards, password change with session revocation, PDF streaming ACL, and queuePosition", async () => {
+    const stamp = Date.now();
+    const { db } = createDatabase(dbUrl!);
+    const restrictedStorage = new LocalVolumeStorage(tmpDir);
+    const restrictedApp = createApp({
+      db,
+      storage: restrictedStorage,
+      config: {
+        databaseUrl: dbUrl!,
+        apiPort: 0,
+        webOrigin: "http://localhost:5173",
+        cookieSecure: false,
+        storageDir: tmpDir,
+        maxUploadBytes: 5 * 1024 * 1024,
+        sessionTtlDays: 14,
+        labInviteCode: "LAB-SECRET-3A",
+        allowedEmailDomains: ["lab.example.jp"],
+      },
+    });
+
+    // 1. GET /api/auth/config must expose requirements without leaking the secret
+    const cfgRes = await restrictedApp.request("/api/auth/config");
+    expect(cfgRes.status).toBe(200);
+    const cfgText = await cfgRes.text();
+    expect(cfgText).not.toContain("LAB-SECRET-3A");
+    expect(JSON.parse(cfgText)).toEqual({
+      inviteRequired: true,
+      allowedEmailDomains: ["lab.example.jp"],
+    });
+
+    // 2. Reject missing/wrong invite code and disallowed email domain
+    const ownerEmail = `s3a-owner-${stamp}@lab.example.jp`;
+    const colEmail = `s3a-col-${stamp}@lab.example.jp`;
+    expect(
+      (
+        await restrictedApp.request("/api/auth/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: ownerEmail,
+            displayName: "Bad Invite",
+            password: "strong-password-123",
+            inviteCode: "WRONG",
+          }),
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await restrictedApp.request("/api/auth/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: `outsider-${stamp}@gmail.com`,
+            displayName: "Bad Domain",
+            password: "strong-password-123",
+            inviteCode: "LAB-SECRET-3A",
+          }),
+        })
+      ).status,
+    ).toBe(403);
+
+    const reg1 = await restrictedApp.request("/api/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: ownerEmail,
+        displayName: "S3A Owner",
+        password: "strong-password-123",
+        inviteCode: "LAB-SECRET-3A",
+      }),
+    });
+    expect(reg1.status).toBe(201);
+    const oldCookie = (reg1.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+
+    const reg2 = await restrictedApp.request("/api/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: colEmail,
+        displayName: "S3A Colleague",
+        password: "strong-password-123",
+        inviteCode: "LAB-SECRET-3A",
+      }),
+    });
+    expect(reg2.status).toBe(201);
+    const colCookie = (reg2.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+
+    // 3. Password change validates current password and revokes prior sessions
+    expect(
+      (
+        await restrictedApp.request("/api/auth/password", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: oldCookie },
+          body: JSON.stringify({
+            currentPassword: "wrong-password",
+            newPassword: "new-strong-password-456",
+          }),
+        })
+      ).status,
+    ).toBe(401);
+
+    const pwRes = await restrictedApp.request("/api/auth/password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: oldCookie },
+      body: JSON.stringify({
+        currentPassword: "strong-password-123",
+        newPassword: "new-strong-password-456",
+      }),
+    });
+    expect(pwRes.status).toBe(200);
+    const ownerCookie = (pwRes.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    expect(ownerCookie).not.toBe(oldCookie);
+
+    expect(
+      (await restrictedApp.request("/api/auth/me", { headers: { Cookie: oldCookie } })).status,
+    ).toBe(401);
+    expect(
+      (await restrictedApp.request("/api/auth/me", { headers: { Cookie: ownerCookie } })).status,
+    ).toBe(200);
+
+    // Re-login works with new password
+    expect(
+      (
+        await restrictedApp.request("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: ownerEmail,
+            password: "new-strong-password-456",
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 4. Queue position ordering across two queued uploads
+    const mkForm = (tag: string) => {
+      const f = new FormData();
+      f.append(
+        "file",
+        new File([`%PDF-1.4\n%s3a-${stamp}-${tag}\n%%EOF\n`], `${tag}.pdf`, {
+          type: "application/pdf",
+        }),
+      );
+      f.append("title", `S3A ${tag}`);
+      return f;
+    };
+    const upA = await restrictedApp.request("/api/papers", {
+      method: "POST",
+      headers: { Cookie: ownerCookie },
+      body: mkForm("first"),
+    });
+    const upB = await restrictedApp.request("/api/papers", {
+      method: "POST",
+      headers: { Cookie: ownerCookie },
+      body: mkForm("second"),
+    });
+    expect(upA.status).toBe(201);
+    expect(upB.status).toBe(201);
+    const aJson = (await upA.json()) as { paper: { id: string }; jobId: string };
+    const bJson = (await upB.json()) as { paper: { id: string }; jobId: string };
+
+    const jobARes = (await (
+      await restrictedApp.request(`/api/jobs/${aJson.jobId}`, {
+        headers: { Cookie: ownerCookie },
+      })
+    ).json()) as { job: { queuePosition: number | null } };
+    const jobBRes = (await (
+      await restrictedApp.request(`/api/jobs/${bJson.jobId}`, {
+        headers: { Cookie: ownerCookie },
+      })
+    ).json()) as { job: { queuePosition: number | null } };
+    expect(typeof jobARes.job.queuePosition).toBe("number");
+    expect(typeof jobBRes.job.queuePosition).toBe("number");
+    expect(jobARes.job.queuePosition!).toBeLessThan(jobBRes.job.queuePosition!);
+
+    const listRes = (await (
+      await restrictedApp.request("/api/papers?scope=mine", {
+        headers: { Cookie: ownerCookie },
+      })
+    ).json()) as {
+      papers: Array<{ id: string; latestJob: { queuePosition: number | null } | null }>;
+    };
+    const posA = listRes.papers.find((p) => p.id === aJson.paper.id)?.latestJob?.queuePosition;
+    const posB = listRes.papers.find((p) => p.id === bJson.paper.id)?.latestJob?.queuePosition;
+    expect(posA).toBe(jobARes.job.queuePosition);
+    expect(posB).toBe(jobBRes.job.queuePosition);
+
+    // 5. Original PDF streaming ACL (owner=200, colleague private=404, colleague shared=200)
+    const ownerPdf = await restrictedApp.request(`/api/papers/${aJson.paper.id}/pdf`, {
+      headers: { Cookie: ownerCookie },
+    });
+    expect(ownerPdf.status).toBe(200);
+    expect(ownerPdf.headers.get("content-type")).toBe("application/pdf");
+    expect(ownerPdf.headers.get("content-disposition")).toBe("inline");
+    expect(ownerPdf.headers.get("cache-control")).toBe("private, no-store");
+    expect(ownerPdf.headers.get("x-content-type-options")).toBe("nosniff");
+    expect((await ownerPdf.text()).startsWith("%PDF-1.4")).toBe(true);
+
+    expect(
+      (
+        await restrictedApp.request(`/api/papers/${aJson.paper.id}/pdf`, {
+          headers: { Cookie: colCookie },
+        })
+      ).status,
+    ).toBe(404);
+
+    // Mark paper A ready and share to lab -> colleague can read PDF & queuePosition becomes null
+    await pool.query(
+      "UPDATE translation_jobs SET status = 'ready', completed_at = NOW() WHERE id = $1",
+      [aJson.jobId],
+    );
+    await pool.query("UPDATE papers SET status = 'ready' WHERE id = $1", [aJson.paper.id]);
+    const readyJob = (await (
+      await restrictedApp.request(`/api/jobs/${aJson.jobId}`, {
+        headers: { Cookie: ownerCookie },
+      })
+    ).json()) as { job: { queuePosition: number | null } };
+    expect(readyJob.job.queuePosition).toBeNull();
+
+    expect(
+      (
+        await restrictedApp.request(`/api/papers/${aJson.paper.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+          body: JSON.stringify({ visibility: "lab" }),
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await restrictedApp.request(`/api/papers/${aJson.paper.id}/pdf`, {
+          headers: { Cookie: colCookie },
+        })
+      ).status,
+    ).toBe(200);
+
     await pool.query("DELETE FROM users WHERE email IN ($1, $2)", [ownerEmail, colEmail]);
   });
 });

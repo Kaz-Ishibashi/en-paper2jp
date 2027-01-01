@@ -3,7 +3,8 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import type { PaperSummary, Visibility } from "@en-paper2jp/schema";
 import { api, downloadExportHtml, readApiError } from "../api/client";
 import type { AppRoute, ScopeFilter } from "../lib/router";
-import { UploadModal } from "./UploadModal";
+import { EditPaperModal } from "./EditPaperModal";
+import { UploadModal, type UploadBatchSummary } from "./UploadModal";
 
 type LibraryRoute = Extract<AppRoute, { kind: "library" }>;
 
@@ -39,6 +40,7 @@ export function LibraryView({
   const queryClient = useQueryClient();
   const [searchInput, setSearchInput] = useState(route.q);
   const [uploadOpen, setUploadOpen] = useState(false);
+  const [editingPaper, setEditingPaper] = useState<PaperSummary | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [knownTags, setKnownTags] = useState<string[]>([]);
@@ -418,7 +420,9 @@ export function LibraryView({
                         {isIndeterminate
                           ? isParsing
                             ? "構造解析中..."
-                            : "待機中"
+                            : job.queuePosition
+                              ? `待機中（${job.queuePosition}番目）`
+                              : "待機中"
                           : `${job.progressCurrent} / ${job.progressTotal} (${pct}%)`}
                       </span>
                     </div>
@@ -486,6 +490,13 @@ export function LibraryView({
                   )}
                   {paper.isOwner && (
                     <>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => setEditingPaper(paper)}
+                      >
+                        編集
+                      </button>
                       {paper.status === "ready" && (
                         <button
                           type="button"
@@ -527,21 +538,41 @@ export function LibraryView({
           open={uploadOpen}
           glossaries={glossariesQuery.data ?? []}
           onClose={() => setUploadOpen(false)}
-          onUploaded={(info) => {
+          onUploaded={(summary: UploadBatchSummary) => {
             setSearchInput("");
             onUpdateRoute({ kind: "library", scope: "mine", q: "", tag: "", fav: false });
             void queryClient.invalidateQueries({ queryKey: ["papers"] });
             void queryClient.invalidateQueries({ queryKey: ["papers-monitor"] });
-            if (info.instantReady) {
-              onNotify("同一PDFの既存訳を再利用しました（待ち時間0秒）", info.paperId);
-            } else if (info.reused) {
-              onNotify("同一PDFの解析結果を再利用して翻訳キューへ追加しました");
+            if (summary.count === 1) {
+              if (summary.instantCount === 1) {
+                onNotify("同一PDFの既存訳を再利用しました（待ち時間0秒）", summary.firstPaperId);
+              } else if (summary.reusedCount === 1) {
+                onNotify("同一PDFの解析結果を再利用して翻訳キューへ追加しました");
+              } else {
+                onNotify("翻訳キューに追加しました。要旨完了後に先読みできます");
+              }
             } else {
-              onNotify("翻訳キューに追加しました。先頭セクション完了後に先読みできます");
+              const notes: string[] = [];
+              if (summary.instantCount > 0) notes.push(`即時再利用 ${summary.instantCount}件`);
+              if (summary.reusedCount > 0) notes.push(`解析再利用 ${summary.reusedCount}件`);
+              const suffix = notes.length > 0 ? `（${notes.join(" / ")}）` : "";
+              onNotify(`${summary.count} 件のPDFを追加しました${suffix}`);
             }
           }}
         />
       )}
+
+      <EditPaperModal
+        paper={editingPaper}
+        onClose={() => setEditingPaper(null)}
+        onSaved={(paperId) => {
+          setActionError(null);
+          onNotify("論文情報を更新しました");
+          void queryClient.invalidateQueries({ queryKey: ["papers"] });
+          void queryClient.invalidateQueries({ queryKey: ["paper-meta", paperId] });
+          void queryClient.invalidateQueries({ queryKey: ["papers-monitor"] });
+        }}
+      />
     </main>
   );
 }

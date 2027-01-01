@@ -20,6 +20,12 @@ export const RegisterInputSchema = z.object({
   email: z.string().trim().email("有効なメールアドレスを入力してください"),
   displayName: z.string().trim().min(1, "表示名を入力してください").max(80),
   password: z.string().min(8, "パスワードは8文字以上にしてください").max(128),
+  inviteCode: z.string().trim().max(128).optional(),
+});
+
+export const ChangePasswordInputSchema = z.object({
+  currentPassword: z.string().min(1, "現在のパスワードを入力してください").max(128),
+  newPassword: z.string().min(8, "新しいパスワードは8文字以上にしてください").max(128),
 });
 
 export const LoginInputSchema = z.object({
@@ -150,6 +156,7 @@ export const JobSummarySchema = z.object({
   stageMessage: z.string(),
   attempts: z.number().int().nonnegative(),
   errorMessage: z.string().nullable(),
+  queuePosition: z.number().int().positive().nullable().optional(),
   startedAt: z.string().nullable(),
   completedAt: z.string().nullable(),
   createdAt: z.string(),

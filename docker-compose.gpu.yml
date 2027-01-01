@@ -4,7 +4,9 @@
 services:
   worker:
     environment:
-      DOCLING_DEVICE: cuda
+      DOCLING_DEVICE: ${DOCLING_DEVICE:-cuda}
+      DOCLING_LAYOUT_BATCH_SIZE: ${DOCLING_LAYOUT_BATCH_SIZE:-32}
+      TRANSLATION_CONCURRENCY: ${TRANSLATION_CONCURRENCY:-8}
     deploy:
       resources:
         reservations:

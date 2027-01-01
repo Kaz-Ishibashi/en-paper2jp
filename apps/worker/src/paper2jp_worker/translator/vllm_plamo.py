@@ -5,7 +5,12 @@ import time
 import httpx
 
 from paper2jp_worker.models import GlossaryTerm, TranslationStyle
-from paper2jp_worker.translator.pfml3 import STOP_TOKENS, build_pfml3_prompt, clean_pfml3_output
+from paper2jp_worker.translator.pfml3 import (
+    STOP_TOKENS,
+    build_pfml3_prompt,
+    clean_pfml3_output,
+    compute_dynamic_max_tokens,
+)
 
 
 def _is_retryable_http_error(exc: httpx.HTTPError) -> bool:
@@ -64,7 +69,7 @@ class VllmPlamoTranslator:
             "model": self.model_name,
             "prompt": prompt,
             "temperature": 0,
-            "max_tokens": self.max_tokens,
+            "max_tokens": compute_dynamic_max_tokens(text, self.max_tokens),
             "stop": STOP_TOKENS,
             "add_special_tokens": True,
         }

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import type { UserSummary } from "@en-paper2jp/schema";
 import { api, readApiError } from "../api/client";
 
@@ -11,8 +11,28 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
   const [email, setEmail] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
+  const [inviteCode, setInviteCode] = useState("");
+  const [inviteRequired, setInviteRequired] = useState(false);
+  const [allowedDomains, setAllowedDomains] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void api.api.auth.config
+      .$get()
+      .then(async (res) => {
+        if (!res.ok || !active) return;
+        const data = await res.json();
+        if (!active) return;
+        setInviteRequired(Boolean(data.inviteRequired));
+        setAllowedDomains(Array.isArray(data.allowedEmailDomains) ? data.allowedEmailDomains : []);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   async function handleSubmit(ev: FormEvent) {
     ev.preventDefault();
@@ -21,7 +41,12 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
     try {
       if (mode === "register") {
         const res = await api.api.auth.register.$post({
-          json: { email, displayName, password },
+          json: {
+            email,
+            displayName,
+            password,
+            ...(inviteCode.trim() ? { inviteCode: inviteCode.trim() } : {}),
+          },
         });
         if (!res.ok) {
           throw new Error(await readApiError(res, "アカウント登録に失敗しました"));
@@ -121,6 +146,11 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
               />
+              {mode === "register" && allowedDomains.length > 0 && (
+                <span style={{ fontSize: "0.74rem", color: "var(--ink-faint)" }}>
+                  許可ドメイン: {allowedDomains.join(", ")}
+                </span>
+              )}
             </label>
 
             {mode === "register" && (
@@ -150,6 +180,21 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
                 onChange={(e) => setPassword(e.target.value)}
               />
             </label>
+
+            {mode === "register" && inviteRequired && (
+              <label className="field">
+                <span className="field-label">研究室招待コード</span>
+                <input
+                  className="input"
+                  type="text"
+                  required
+                  autoComplete="off"
+                  placeholder="管理者から共有されたコード"
+                  value={inviteCode}
+                  onChange={(e) => setInviteCode(e.target.value)}
+                />
+              </label>
+            )}
 
             <button
               type="submit"

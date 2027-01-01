@@ -16,6 +16,10 @@ class WorkerSettings(BaseSettings):
     docling_formula_enrichment: bool = False
     docling_images_scale: float = 1.5
     docling_table_mode: Literal["fast", "accurate"] = "fast"
+    docling_pdf_backend: Literal["dlparse_v4", "pypdfium2"] = "dlparse_v4"
+    docling_layout_batch_size: int = 32
+    docling_table_batch_size: int = 4
+    docling_ocr_batch_size: int = 4
     docling_num_threads: int = 0
     docling_max_pages: int = 120
     docling_timeout_sec: float = 300.0
@@ -30,6 +34,8 @@ class WorkerSettings(BaseSettings):
 
     worker_poll_interval_sec: float = 2.0
     translation_concurrency: int = 4
+    translation_batch_max_items: int = 12
+    translation_batch_max_chars: int = 1400
     history_window_size: int = 4
     max_chunk_words: int = 160
     max_chunk_sentences: int = 4

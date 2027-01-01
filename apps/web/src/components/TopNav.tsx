@@ -5,6 +5,7 @@ interface TopNavProps {
   activeTab: "library" | "glossaries";
   activeJobCount?: number;
   onNavigate: (tab: "library" | "glossaries") => void;
+  onOpenPasswordModal: () => void;
   onLogout: () => void;
 }
 
@@ -13,6 +14,7 @@ export function TopNav({
   activeTab,
   activeJobCount = 0,
   onNavigate,
+  onOpenPasswordModal,
   onLogout,
 }: TopNavProps) {
   return (
@@ -61,6 +63,9 @@ export function TopNav({
             </button>
           )}
           <span className="user-label">{user.displayName}</span>
+          <button type="button" className="btn btn-sm" onClick={onOpenPasswordModal}>
+            パスワード変更
+          </button>
           <button type="button" className="btn btn-sm" onClick={onLogout}>
             ログアウト
           </button>

@@ -653,3 +653,45 @@
 .toast-bar .btn:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.24);
 }
+
+/* Phase 3A: Multi-PDF upload file queue list */
+.upload-file-list {
+  list-style: none;
+  margin: 0;
+  padding: 0.35rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-paper);
+  max-height: 180px;
+  overflow-y: auto;
+  display: grid;
+  gap: 0.25rem;
+}
+
+.upload-file-item {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.28rem 0.45rem;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.8rem;
+}
+
+.upload-file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.upload-file-size {
+  color: var(--ink-faint);
+  font-size: 0.74rem;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+

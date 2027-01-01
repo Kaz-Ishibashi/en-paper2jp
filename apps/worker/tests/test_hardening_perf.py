@@ -182,14 +182,22 @@ def test_progressive_partial_flush_and_section_parallel_execution() -> None:
         partial_ir_cb=snapshots.append,
     )
 
-    assert len(snapshots) >= 1
+    assert len(snapshots) >= 2
     first = snapshots[0]
     first_blocks = {b.id: b.target_ja for b in first.blocks}
     assert first.metadata.title_ja == "JA[Progressive Title]"
     assert first.metadata.abstract_ja == "JA[Progressive Abstract.]"
-    assert first_blocks["b_1"] == "JA[FIRST_SECTION_BODY]"
+    # Stage 1 flushes title/abstract/first heading before body translation starts
+    assert first_blocks["h_1"] == "JA[1. Intro]"
+    assert first_blocks["b_1"] == ""
     assert first_blocks["b_2"] == ""
     assert first_blocks["b_3"] == ""
+
+    # Subsequent snapshot captures finished first section while others run in parallel
+    assert any(
+        {b.id: b.target_ja for b in snap.blocks}["b_1"] == "JA[FIRST_SECTION_BODY]"
+        for snap in snapshots[1:]
+    )
 
     assert translator.max_active >= 2
     final_blocks = {b.id: b.target_ja for b in final_ir.blocks}
@@ -365,3 +373,232 @@ def test_process_job_disables_partial_flush_for_completed_paper(
         worker_main.process_job(conn=None, job=job, settings=settings, parser=None, translator=None)  # type: ignore[arg-type]
 
     assert seen_callbacks == [False, True]
+
+
+def test_short_batch_packs_reduces_calls_and_isolates_math_tokens() -> None:
+    from paper2jp_worker.pipeline.runner import (
+        _group_short_items,
+        _translate_short_batch,
+        pack_short_batch,
+        parse_short_batch_output,
+    )
+    from paper2jp_worker.translator.mock_translator import MockTranslator
+
+    items = [
+        (("h_1", "plain"), "Method $x_1 + y_1$", "ctx"),
+        (("h_2", "plain"), "Loss $M_0 + z$", "ctx"),
+        (("h_3", "plain"), "Safe text with </div> marker", "ctx"),
+        (("h_4", "plain"), 'Upper <DIV DATA-SEG="0">x</DIV>', "ctx"),
+        (("h_5", "plain"), "Evaluation Metric", "ctx"),
+    ]
+    groups = _group_short_items(items, max_items=12, max_chars=1400)
+    # Unsafe delimiter items must be isolated into singleton groups
+    assert [len(g) for g in groups] == [2, 1, 1, 1]
+
+    class RecordingBatchTranslator(MockTranslator):
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def translate(
+            self,
+            text: str,
+            *,
+            style: str = "plain",
+            context: str | None = None,
+            history: list[tuple[str, str]] | None = None,
+            glossary: list[GlossaryTerm] | None = None,
+        ) -> str:
+            self.calls.append(text)
+            return super().translate(
+                text,
+                style=style,
+                context=context,
+                history=history,
+                glossary=glossary,
+            )
+
+    translator = RecordingBatchTranslator()
+    results, calls = _translate_short_batch(
+        translator,
+        groups[0],
+        style="plain",
+        context="Paper context",
+        glossary=[],
+    )
+    assert calls == 1
+    assert len(translator.calls) == 1
+    assert '<div data-seg="0">' in translator.calls[0]
+    assert "$x_1 + y_1$" in results[0]
+    assert "$M_0 + z$" in results[1]
+    assert "$M_0 + z$" not in results[0]
+    assert "$x_1 + y_1$" not in results[1]
+
+    packed = pack_short_batch(["alpha", "beta"])
+    assert parse_short_batch_output(packed, 2) == ["alpha", "beta"]
+    assert parse_short_batch_output('<div data-seg="1">b</div><div data-seg="0">a</div>', 2) is None
+    assert parse_short_batch_output('<div data-seg="0">a</div>trailing', 1) is None
+
+
+def test_short_batch_falls_back_on_malformed_tag_output() -> None:
+    from paper2jp_worker.pipeline.runner import _translate_short_batch
+
+    class FlakyBatchTranslator:
+        backend_name = "flaky"
+        model_name = "flaky-v1"
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def translate(
+            self,
+            text: str,
+            *,
+            style: str = "plain",
+            context: str | None = None,
+            history: list[tuple[str, str]] | None = None,
+            glossary: list[GlossaryTerm] | None = None,
+        ) -> str:
+            self.calls.append(text)
+            if '<div data-seg="0">' in text:
+                return '<div data-seg="0">broken output without closing tag'
+            return f"JA[{text}]"
+
+    translator = FlakyBatchTranslator()
+    items = [
+        (("c_1", "plain"), "First caption.", "ctx"),
+        (("c_2", "plain"), "Second caption with $E=mc^2$.", "ctx"),
+    ]
+    results, calls = _translate_short_batch(
+        translator,
+        items,
+        style="plain",
+        context="Paper",
+        glossary=[],
+    )
+    assert calls == 2
+    assert len(translator.calls) == 3  # 1 failed batch + 2 fallback single calls
+    assert results == ["JA[First caption.]", "JA[Second caption with $E=mc^2$.]"]
+
+
+def test_dynamic_max_tokens_scales_with_input_length() -> None:
+    from paper2jp_worker.translator.pfml3 import compute_dynamic_max_tokens
+
+    assert compute_dynamic_max_tokens("hi", 2048) == 256
+    mid = compute_dynamic_max_tokens("a" * 300, 2048)
+    assert 256 < mid < 2048
+    assert mid == int(300 * 2.2) + 192
+    assert compute_dynamic_max_tokens("a" * 5000, 1024) == 1024
+
+
+def test_docling_parser_uses_threaded_options_and_caps_cpu_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from paper2jp_worker.parser.docling_parser import DoclingPdfParser
+
+    captured: dict[str, Any] = {}
+
+    docling_pkg = types.ModuleType("docling")
+    datamodel_pkg = types.ModuleType("docling.datamodel")
+    backend_pkg = types.ModuleType("docling.backend")
+
+    accel_mod = types.ModuleType("docling.datamodel.accelerator_options")
+
+    class FakeAcceleratorOptions:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    accel_mod.AcceleratorOptions = FakeAcceleratorOptions  # type: ignore[attr-defined]
+
+    base_mod = types.ModuleType("docling.datamodel.base_models")
+
+    class FakeInputFormat:
+        PDF = "pdf"
+
+    base_mod.InputFormat = FakeInputFormat  # type: ignore[attr-defined]
+
+    pipe_mod = types.ModuleType("docling.datamodel.pipeline_options")
+
+    class FakeTableFormerMode:
+        FAST = "fast"
+        ACCURATE = "accurate"
+
+    class FakeTableStructureOptions:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    class FakePdfPipelineOptions:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.document_timeout = 0.0
+
+    class FakeThreadedPdfPipelineOptions(FakePdfPipelineOptions):
+        pass
+
+    pipe_mod.TableFormerMode = FakeTableFormerMode  # type: ignore[attr-defined]
+    pipe_mod.TableStructureOptions = FakeTableStructureOptions  # type: ignore[attr-defined]
+    pipe_mod.PdfPipelineOptions = FakePdfPipelineOptions  # type: ignore[attr-defined]
+    pipe_mod.ThreadedPdfPipelineOptions = FakeThreadedPdfPipelineOptions  # type: ignore[attr-defined]
+
+    conv_mod = types.ModuleType("docling.document_converter")
+
+    class FakePdfFormatOption:
+        def __init__(self, **kwargs: Any) -> None:
+            captured["format_option"] = kwargs
+
+    class FakeDocumentConverter:
+        def __init__(self, **kwargs: Any) -> None:
+            captured["converter"] = kwargs
+
+    conv_mod.PdfFormatOption = FakePdfFormatOption  # type: ignore[attr-defined]
+    conv_mod.DocumentConverter = FakeDocumentConverter  # type: ignore[attr-defined]
+
+    pypdfium_mod = types.ModuleType("docling.backend.pypdfium2_backend")
+
+    class FakePyPdfiumDocumentBackend:
+        pass
+
+    pypdfium_mod.PyPdfiumDocumentBackend = FakePyPdfiumDocumentBackend  # type: ignore[attr-defined]
+
+    for mod_name, mod_obj in {
+        "docling": docling_pkg,
+        "docling.datamodel": datamodel_pkg,
+        "docling.backend": backend_pkg,
+        "docling.datamodel.accelerator_options": accel_mod,
+        "docling.datamodel.base_models": base_mod,
+        "docling.datamodel.pipeline_options": pipe_mod,
+        "docling.document_converter": conv_mod,
+        "docling.backend.pypdfium2_backend": pypdfium_mod,
+    }.items():
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+    cpu_parser = DoclingPdfParser(
+        device="cpu",
+        pdf_backend="pypdfium2",
+        layout_batch_size=32,
+        table_batch_size=6,
+        ocr_batch_size=5,
+        num_threads=4,
+        timeout_sec=180.0,
+    )
+    cpu_parser._get_converter()
+    cpu_opts = captured["format_option"]["pipeline_options"]
+    assert isinstance(cpu_opts, FakeThreadedPdfPipelineOptions)
+    assert cpu_opts.kwargs["layout_batch_size"] == 8  # capped on CPU
+    assert cpu_opts.kwargs["table_batch_size"] == 6
+    assert cpu_opts.kwargs["ocr_batch_size"] == 5
+    assert cpu_opts.document_timeout == 180.0
+    assert captured["format_option"]["backend"] is FakePyPdfiumDocumentBackend
+
+    cuda_parser = DoclingPdfParser(
+        device="cuda",
+        pdf_backend="dlparse_v4",
+        layout_batch_size=32,
+    )
+    cuda_parser._get_converter()
+    cuda_opts = captured["format_option"]["pipeline_options"]
+    assert isinstance(cuda_opts, FakeThreadedPdfPipelineOptions)
+    assert cuda_opts.kwargs["layout_batch_size"] == 32
+    assert "backend" not in captured["format_option"]

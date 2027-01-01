@@ -151,7 +151,17 @@ Research Square 形式の 25 ページ STEM+医療系プレプリント PDF で�
 - [x] リロード・状態永続化（History API URL ルーティング、`localStorage` 表示設定、`sessionStorage` スクロール復元、失敗カード再試行、経過時間・滞留警告・完了トースト）
 - [x] オフラインHTML品質改善（日本語のみ表示での数値セル保持、Base64 図表の重複排除、シングルパス安全な Markdown、数式の通貨/エスケープ `\$` 誤認回避）
 
-### Phase 3: 今後の拡張（予定）
-- [ ] Google / GitHub OAuth ログイン対応
-- [ ] GPU 実機（`vLLM` + `PLaMo 3 Translate`）での翻訳品質・スループット実測ベンチマーク
-- [ ] サンプル論文による公開デモ HTML の同梱
+### Phase 3A: 高速化・原典PDF参照・研究室運用（実装済み）
+- [x] Docling `ThreadedPdfPipelineOptions`＋バッチサイズ最適化・`pypdfium2` 切替対応＋`vllm --gpu-memory-utilization` による VRAM 競合対策
+- [x] 表セル・見出しの HTML タグまとめ翻訳（厳格検証＋個別フォールバック）＋動的 `max_tokens`・並列度引き上げ
+- [x] 要旨先行フラッシュ＋導入セクションと他セクションの並列重複実行
+- [x] 元PDFページ参照ドロワー（`GET /api/papers/:id/pdf`、各ブロックの `p.N` から原文確認）
+- [x] 研究室運用ガード（`LAB_INVITE_CODE`・`ALLOWED_EMAIL_DOMAINS`・パスワード変更モーダル・`pnpm reset-password` CLI・キュー待ち順位表示）
+- [x] 論文タイトル/タグ編集モーダル & 複数PDF一括アップロード
+
+### Phase 3B以降: 今後の拡張（予定）
+- [ ] 数式領域 PNG クロップフォールバック & スキャンPDF自動OCR判定
+- [ ] リーダー内検索・注釈フィルタ & ライブラリ全文検索・ページネーション
+- [ ] Markdown（Obsidian/Notion）出力・BibTeX コピー・用語集 CSV 入出力 & リーダー即登録
+- [ ] 翻訳メモリ永続化・中断レジューム & arXiv HTML 直接取り込み
+- [ ] Google / GitHub OAuth ログイン対応 & GPU 実機（`vLLM` + `PLaMo 3 Translate`）ベンチマーク

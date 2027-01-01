@@ -112,3 +112,8 @@ def clean_pfml3_output(raw: str) -> str:
     """Strip any trailing special PFML3 stop tokens emitted by the model."""
     cleaned = re.sub(r"(?:<\|plamo:tag\|>|<\|plamo:bos\|>).*$", "", raw, flags=re.DOTALL)
     return cleaned.strip()
+
+
+def compute_dynamic_max_tokens(text: str, configured_max: int) -> int:
+    """Scale output token limit to input size while honoring the configured ceiling."""
+    return min(configured_max, max(256, int(len(text) * 2.2) + 192))
