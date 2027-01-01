@@ -2,7 +2,8 @@ import { Fragment, type ReactNode } from "react";
 
 function renderInline(text: string, keyPrefix: string): ReactNode[] {
   const nodes: ReactNode[] = [];
-  const tokenRe = /(`[^`]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g;
+  const tokenRe =
+    /(`[^`\n]+`|\*\*[^*\n]+\*\*|(?<![a-zA-Z0-9*])\*[^*\s](?:[^*\n]*[^*\s])?\*(?![a-zA-Z0-9*]))/g;
   let lastIndex = 0;
   let idx = 0;
 

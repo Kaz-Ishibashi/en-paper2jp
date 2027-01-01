@@ -1,12 +1,14 @@
-import { useRef, useState, type DragEvent, type FormEvent } from "react";
+import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import type { GlossarySummary } from "@en-paper2jp/schema";
 import { uploadPaperPdf } from "../api/client";
+
+const MAX_PDF_BYTES = 50 * 1024 * 1024;
 
 interface UploadModalProps {
   open: boolean;
   glossaries: GlossarySummary[];
   onClose: () => void;
-  onUploaded: () => void;
+  onUploaded: (info: { paperId: string; instantReady?: boolean; reused?: boolean }) => void;
 }
 
 export function UploadModal({
@@ -25,12 +27,34 @@ export function UploadModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && !submitting) onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [open, submitting, onClose]);
+
   if (!open) return null;
 
   function pickFile(candidate: File | undefined) {
     if (!candidate) return;
     if (!candidate.name.toLowerCase().endsWith(".pdf")) {
       setError("PDFファイル（.pdf）のみアップロードできます。");
+      return;
+    }
+    if (candidate.size === 0) {
+      setError("空のファイルはアップロードできません。");
+      return;
+    }
+    if (candidate.size > MAX_PDF_BYTES) {
+      setError("ファイルサイズが上限（50MB）を超えています。");
       return;
     }
     setError(null);
@@ -55,18 +79,18 @@ export function UploadModal({
     setError(null);
     setSubmitting(true);
     try {
-      await uploadPaperPdf({
+      const res = await uploadPaperPdf({
         file,
         title,
         translationStyle: style,
-        glossaryId: glossaryId || null,
+        glossaryId: glossaryId && glossaries.some((g) => g.id === glossaryId) ? glossaryId : null,
         tags,
       });
-      setFile(null);
-      setTitle("");
-      setTags("");
-      setGlossaryId("");
-      onUploaded();
+      onUploaded({
+        paperId: res.paper.id,
+        instantReady: res.instantReady,
+        reused: res.reused,
+      });
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : "アップロードに失敗しました");
@@ -113,7 +137,10 @@ export function UploadModal({
             role="button"
             tabIndex={0}
             onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") inputRef.current?.click();
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                inputRef.current?.click();
+              }
             }}
           >
             <input
@@ -131,7 +158,7 @@ export function UploadModal({
             ) : (
               <>
                 <strong>PDFファイルをドロップ、またはクリックして選択</strong>
-                <span>最大 50MB · 理工系・医療系の2段組み論文にも対応</span>
+                <span>最大 50MB · 理工系・医療系の2段組み論文にも対応（同一PDFは自動再利用）</span>
               </>
             )}
           </div>

@@ -379,45 +379,81 @@ export const glossaryRoutes = new Hono<AppBindings>()
       }
       const input = c.req.valid("json");
 
-      const parentRows = await db
-        .select({ userId: glossaries.userId, visibility: glossaries.visibility })
-        .from(glossaries)
-        .where(eq(glossaries.id, glossaryId))
-        .limit(1);
-      const parent = parentRows[0];
-      if (!parent || !canReadGlossary(parent, user.id)) {
-        return c.json({ error: "用語集が見つかりません" }, 404);
-      }
-      if (parent.userId !== user.id) {
-        return c.json({ error: "この操作は所有者のみ実行できます" }, 403);
-      }
+      const result = await db.transaction(async (tx) => {
+        const parentRows = await tx
+          .select({ userId: glossaries.userId, visibility: glossaries.visibility })
+          .from(glossaries)
+          .where(eq(glossaries.id, glossaryId))
+          .for("update")
+          .limit(1);
+        const parent = parentRows[0];
+        if (!parent || !canReadGlossary(parent, user.id)) {
+          return { kind: "not_found" as const };
+        }
+        if (parent.userId !== user.id) {
+          return { kind: "forbidden" as const };
+        }
 
-      const [entry] = await db
-        .insert(glossaryEntries)
-        .values({
-          glossaryId,
-          sourceTerm: input.sourceTerm,
-          targetTerm: input.targetTerm,
-          note: input.note,
-        })
-        .onConflictDoUpdate({
-          target: [glossaryEntries.glossaryId, glossaryEntries.sourceTerm],
-          set: {
+        const existingTerm = await tx
+          .select({ id: glossaryEntries.id })
+          .from(glossaryEntries)
+          .where(
+            and(
+              eq(glossaryEntries.glossaryId, glossaryId),
+              eq(glossaryEntries.sourceTerm, input.sourceTerm),
+            ),
+          )
+          .limit(1);
+
+        if (existingTerm.length === 0) {
+          const countRows = await tx
+            .select({ count: sql<number>`count(*)::int` })
+            .from(glossaryEntries)
+            .where(eq(glossaryEntries.glossaryId, glossaryId));
+          if (Number(countRows[0]?.count ?? 0) >= 1000) {
+            return { kind: "limit" as const };
+          }
+        }
+
+        const [entry] = await tx
+          .insert(glossaryEntries)
+          .values({
+            glossaryId,
+            sourceTerm: input.sourceTerm,
             targetTerm: input.targetTerm,
             note: input.note,
-          },
-        })
-        .returning();
+          })
+          .onConflictDoUpdate({
+            target: [glossaryEntries.glossaryId, glossaryEntries.sourceTerm],
+            set: {
+              targetTerm: input.targetTerm,
+              note: input.note,
+            },
+          })
+          .returning();
 
-      await db
-        .update(glossaries)
-        .set({ updatedAt: new Date() })
-        .where(eq(glossaries.id, glossaryId));
+        await tx
+          .update(glossaries)
+          .set({ updatedAt: new Date() })
+          .where(eq(glossaries.id, glossaryId));
 
-      if (!entry) {
-        return c.json({ error: "用語の登録に失敗しました" }, 500);
+        if (!entry) {
+          throw new Error("Failed to upsert glossary entry");
+        }
+        return { kind: "ok" as const, entry };
+      });
+
+      if (result.kind === "not_found") {
+        return c.json({ error: "用語集が見つかりません" }, 404);
+      }
+      if (result.kind === "forbidden") {
+        return c.json({ error: "この操作は所有者のみ実行できます" }, 403);
+      }
+      if (result.kind === "limit") {
+        return c.json({ error: "1つの用語集に登録できる用語は1000件までです" }, 400);
       }
 
+      const { entry } = result;
       return c.json(
         {
           entry: {

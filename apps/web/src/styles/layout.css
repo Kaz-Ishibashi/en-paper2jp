@@ -580,3 +580,76 @@
   color: var(--ink-muted);
   font-size: 0.82rem;
 }
+
+/* Phase 2.5: Global active job pill, indeterminate bar, and toast */
+.active-jobs-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  padding: 0.24rem 0.68rem;
+  cursor: pointer;
+}
+
+.active-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--accent);
+  animation: pulse-dot 1.4s ease-in-out infinite;
+}
+
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.85); }
+}
+
+.progress-fill.indeterminate {
+  width: 36% !important;
+  animation: slide-indeterminate 1.4s ease-in-out infinite;
+}
+
+@keyframes slide-indeterminate {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(300%); }
+}
+
+.stall-warning {
+  font-size: 0.78rem;
+  color: var(--cite);
+  background: var(--cite-soft);
+  border: 1px solid var(--cite-border);
+  border-radius: var(--radius-sm);
+  padding: 0.4rem 0.65rem;
+}
+
+.toast-bar {
+  position: fixed;
+  right: 1.25rem;
+  bottom: 1.25rem;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  background: var(--ink);
+  color: #fff;
+  padding: 0.7rem 1rem;
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+  font-size: 0.86rem;
+}
+
+.toast-bar .btn {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: #fff;
+}
+
+.toast-bar .btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.24);
+}

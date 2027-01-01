@@ -17,16 +17,58 @@ export interface AppDeps {
   config: AppConfig;
 }
 
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
 export function createApp(deps: AppDeps) {
+  const allowedOrigins = new Set(
+    deps.config.webOrigin
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+
   const base = new Hono<AppBindings>()
     .use("*", logger())
     .use(
       "/api/*",
       cors({
-        origin: deps.config.webOrigin,
+        origin: (origin) => {
+          if (!origin) return undefined;
+          return allowedOrigins.has(origin) ? origin : undefined;
+        },
         credentials: true,
       }),
     )
+    .use("/api/*", async (c, next) => {
+      if (!SAFE_METHODS.has(c.req.method)) {
+        const fetchSite = c.req.header("sec-fetch-site");
+        if (fetchSite === "cross-site") {
+          return c.json({ error: "不正な送信元からのリクエストです" }, 403);
+        }
+        const origin = c.req.header("origin");
+        if (origin && !allowedOrigins.has(origin)) {
+          return c.json({ error: "不正な送信元からのリクエストです" }, 403);
+        }
+
+        const reqPath = c.req.path;
+        const isMultipartUpload = reqPath === "/api/papers" && c.req.method === "POST";
+        const isLogout = reqPath === "/api/auth/logout" && c.req.method === "POST";
+        if (!isMultipartUpload && !isLogout) {
+          const contentType = c.req.header("content-type");
+          const isDeleteWithoutBody = c.req.method === "DELETE" && !contentType;
+          if (
+            !isDeleteWithoutBody &&
+            (!contentType || !contentType.toLowerCase().startsWith("application/json"))
+          ) {
+            return c.json(
+              { error: "Content-Type は application/json を指定してください" },
+              415,
+            );
+          }
+        }
+      }
+      await next();
+    })
     .use("*", async (c, next) => {
       c.set("db", deps.db);
       c.set("storage", deps.storage);

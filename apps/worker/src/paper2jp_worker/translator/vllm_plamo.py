@@ -8,6 +8,13 @@ from paper2jp_worker.models import GlossaryTerm, TranslationStyle
 from paper2jp_worker.translator.pfml3 import STOP_TOKENS, build_pfml3_prompt, clean_pfml3_output
 
 
+def _is_retryable_http_error(exc: httpx.HTTPError) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return status == 429 or status >= 500
+    return True
+
+
 class VllmPlamoTranslator:
     """Calls vLLM OpenAI-compatible Completions API with raw PFML3 prompts."""
 
@@ -18,6 +25,7 @@ class VllmPlamoTranslator:
         base_url: str,
         model_name: str,
         *,
+        api_key: str = "",
         max_tokens: int = 2048,
         max_prompt_chars: int = 24000,
         timeout_sec: float = 120.0,
@@ -29,7 +37,11 @@ class VllmPlamoTranslator:
         self.max_prompt_chars = max_prompt_chars
         self.timeout_sec = timeout_sec
         self.max_retries = max_retries
-        self._client = httpx.Client(timeout=timeout_sec)
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key.strip() else {}
+        self._client = httpx.Client(
+            timeout=httpx.Timeout(connect=10.0, read=timeout_sec, write=30.0, pool=30.0),
+            headers=headers,
+        )
 
     def translate(
         self,
@@ -63,9 +75,23 @@ class VllmPlamoTranslator:
                 resp = self._client.post(f"{self.base_url}/v1/completions", json=payload)
                 resp.raise_for_status()
                 data = resp.json()
-                raw_text = data["choices"][0]["text"]
-                return clean_pfml3_output(raw_text)
-            except (httpx.HTTPError, KeyError, IndexError) as exc:
+                choice = data["choices"][0]
+                if choice.get("finish_reason") == "length":
+                    raise RuntimeError("vLLM output truncated (finish_reason=length)")
+                raw_text = choice.get("text")
+                if not isinstance(raw_text, str):
+                    raise RuntimeError("vLLM returned non-string completion text")
+                cleaned = clean_pfml3_output(raw_text)
+                if text.strip() and not cleaned:
+                    raise RuntimeError("vLLM returned empty translation output")
+                return cleaned
+            except httpx.HTTPError as exc:
+                last_err = exc
+                if not _is_retryable_http_error(exc):
+                    raise RuntimeError(f"vLLM non-retryable HTTP error: {exc}") from exc
+                if attempt < self.max_retries:
+                    time.sleep(1.5 * attempt)
+            except (KeyError, IndexError, TypeError, ValueError, RuntimeError) as exc:
                 last_err = exc
                 if attempt < self.max_retries:
                     time.sleep(1.5 * attempt)

@@ -24,7 +24,10 @@ export const RegisterInputSchema = z.object({
 
 export const LoginInputSchema = z.object({
   email: z.string().trim().email("有効なメールアドレスを入力してください"),
-  password: z.string().min(1, "パスワードを入力してください"),
+  password: z
+    .string()
+    .min(1, "パスワードを入力してください")
+    .max(128, "パスワードは128文字以内にしてください"),
 });
 
 export const UserSummarySchema = z.object({
@@ -119,9 +122,15 @@ export const UpsertAnnotationInputSchema = z.object({
   noteMd: z.string().max(10000).default(""),
 });
 
+export const PatchAnnotationInputSchema = z.object({
+  color: HighlightColorSchema.optional(),
+  noteMd: z.string().max(10000).optional(),
+});
+
 export const RetranslatePaperInputSchema = z.object({
   translationStyle: TranslationStyleSchema.optional(),
   glossaryId: z.string().uuid().nullable().optional(),
+  forceReparse: z.boolean().optional(),
 });
 
 export const RetranslateBlockInputSchema = z.object({
@@ -153,6 +162,7 @@ export const PaperSummarySchema = z.object({
   originalFilename: z.string(),
   pageCount: z.number().int().nonnegative(),
   status: PaperStatusSchema,
+  partialReady: z.boolean(),
   translationStyle: TranslationStyleSchema,
   glossaryId: z.string().uuid().nullable(),
   glossaryName: z.string().nullable(),

@@ -46,4 +46,17 @@ export class LocalVolumeStorage implements StorageAdapter {
     const targetPath = this.resolveSafePath(prefix);
     await fs.rm(targetPath, { recursive: true, force: true });
   }
+
+  async copyPrefix(srcPrefix: string, destPrefix: string): Promise<void> {
+    const srcPath = this.resolveSafePath(srcPrefix);
+    const destPath = this.resolveSafePath(destPrefix);
+    try {
+      const stat = await fs.stat(srcPath);
+      if (!stat.isDirectory()) return;
+    } catch {
+      return;
+    }
+    await fs.mkdir(destPath, { recursive: true });
+    await fs.cp(srcPath, destPath, { recursive: true, force: true });
+  }
 }

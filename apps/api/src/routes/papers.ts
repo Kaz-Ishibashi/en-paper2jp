@@ -1,16 +1,18 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { zValidator } from "@hono/zod-validator";
-import { and, desc, eq, inArray, or } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import {
   DocumentIRSchema,
+  PatchAnnotationInputSchema,
   RetranslateBlockInputSchema,
   RetranslatePaperInputSchema,
   TranslationStyleSchema,
   UpdatePaperInputSchema,
   UpsertAnnotationInputSchema,
   type BlockAnnotation,
+  type DocumentIR,
   type HighlightColor,
   type JobSummary,
   type JobType,
@@ -38,10 +40,61 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const BLOCK_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const ACTIVE_STATUSES = ["queued", "parsing", "translating"] as const;
 
+type JobRowLite = {
+  id: string;
+  paperId: string;
+  jobType: string;
+  targetBlockId: string | null;
+  status: string;
+  progressCurrent: number;
+  progressTotal: number;
+  stageMessage: string;
+  attempts: number;
+  errorMessage: string | null;
+  startedAt: Date | null;
+  completedAt: Date | null;
+  createdAt: Date;
+};
+
+function isPgUniqueViolation(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { code?: string; cause?: { code?: string } };
+  return e.code === "23505" || e.cause?.code === "23505";
+}
+
+function canonicalizeGlossarySnapshot(items: GlossarySnapshotItem[]): string {
+  const normalized = items
+    .map((item) => ({
+      source: item.source.trim(),
+      target: item.target.trim(),
+    }))
+    .sort((a, b) => a.source.localeCompare(b.source) || a.target.localeCompare(b.target));
+  return JSON.stringify(normalized);
+}
+
+function stripTranslationsFromIr(ir: DocumentIR): DocumentIR {
+  return {
+    ...ir,
+    metadata: {
+      ...ir.metadata,
+      title_ja: "",
+      abstract_ja: "",
+    },
+    sections: ir.sections.map((s) => ({ ...s, title_ja: "" })),
+    blocks: ir.blocks.map((b) => (b.skip_translation ? b : { ...b, target_ja: "" })),
+    assets: ir.assets.map((a) => ({
+      ...a,
+      caption_ja: "",
+      table_headers_ja: [],
+      table_rows_ja: [],
+    })),
+  };
+}
+
 function sanitizeDownloadFilename(title: string): string {
   const cleaned = title
     .replace(/[^a-zA-Z0-9._-]+/g, "_")
-    .replace(/^_+|_+$/g, "")
+    .replace(/^[._-]+|[._-]+$/g, "")
     .slice(0, 64);
   return `${cleaned || "paper"}.bilingual.html`;
 }
@@ -62,7 +115,7 @@ function normalizeTags(raw: string[] | string): string[] {
   return out;
 }
 
-function toJobSummary(job: typeof translationJobs.$inferSelect): JobSummary {
+function toJobSummary(job: JobRowLite): JobSummary {
   return {
     id: job.id,
     paperId: job.paperId,
@@ -93,11 +146,27 @@ function toAnnotationDto(row: typeof blockAnnotations.$inferSelect): BlockAnnota
   };
 }
 
+function maskGlossaryForRequester(
+  glossaryId: string | null,
+  glossaryName: string | null,
+  glossaryOwnerId: string | null,
+  glossaryVisibility: string | null,
+  requesterId: string,
+): { glossaryId: string | null; glossaryName: string | null } {
+  if (!glossaryId) return { glossaryId: null, glossaryName: null };
+  if (glossaryOwnerId === requesterId || glossaryVisibility === "lab") {
+    return { glossaryId, glossaryName: glossaryName ?? null };
+  }
+  return { glossaryId: null, glossaryName: null };
+}
+
 async function fetchAccessiblePaper(db: Database, id: string, userId: string) {
   const rows = await db
     .select({
       paper: papers,
       glossaryName: glossaries.name,
+      glossaryOwnerId: glossaries.userId,
+      glossaryVisibility: glossaries.visibility,
       ownerName: users.displayName,
     })
     .from(papers)
@@ -112,9 +181,17 @@ async function fetchAccessiblePaper(db: Database, id: string, userId: string) {
   if (!isOwner && row.paper.visibility !== "lab") {
     return null;
   }
+  const maskedGlossary = maskGlossaryForRequester(
+    row.paper.glossaryId,
+    row.glossaryName,
+    row.glossaryOwnerId,
+    row.glossaryVisibility,
+    userId,
+  );
   return {
     paper: row.paper,
-    glossaryName: row.glossaryName ?? null,
+    glossaryId: maskedGlossary.glossaryId,
+    glossaryName: maskedGlossary.glossaryName,
     ownerName: row.ownerName,
     isOwner,
   };
@@ -148,18 +225,38 @@ async function loadGlossarySnapshot(
   return { ok: true, snapshot: entries };
 }
 
-async function hasActiveJob(db: Database, paperId: string): Promise<boolean> {
+async function fetchLatestJobsByPaper(
+  db: Database,
+  paperIds: string[],
+): Promise<Map<string, JobRowLite>> {
+  const map = new Map<string, JobRowLite>();
+  if (paperIds.length === 0) return map;
+
+  // Exclude glossary_snapshot_json and fetch at most one latest job per paper.
   const rows = await db
-    .select({ id: translationJobs.id })
+    .selectDistinctOn([translationJobs.paperId], {
+      id: translationJobs.id,
+      paperId: translationJobs.paperId,
+      jobType: translationJobs.jobType,
+      targetBlockId: translationJobs.targetBlockId,
+      status: translationJobs.status,
+      progressCurrent: translationJobs.progressCurrent,
+      progressTotal: translationJobs.progressTotal,
+      stageMessage: translationJobs.stageMessage,
+      attempts: translationJobs.attempts,
+      errorMessage: translationJobs.errorMessage,
+      startedAt: translationJobs.startedAt,
+      completedAt: translationJobs.completedAt,
+      createdAt: translationJobs.createdAt,
+    })
     .from(translationJobs)
-    .where(
-      and(
-        eq(translationJobs.paperId, paperId),
-        inArray(translationJobs.status, [...ACTIVE_STATUSES]),
-      ),
-    )
-    .limit(1);
-  return rows.length > 0;
+    .where(inArray(translationJobs.paperId, paperIds))
+    .orderBy(translationJobs.paperId, desc(translationJobs.createdAt));
+
+  for (const row of rows) {
+    map.set(row.paperId, row);
+  }
+  return map;
 }
 
 export const paperRoutes = new Hono<AppBindings>()
@@ -183,6 +280,8 @@ export const paperRoutes = new Hono<AppBindings>()
       .select({
         paper: papers,
         glossaryName: glossaries.name,
+        glossaryOwnerId: glossaries.userId,
+        glossaryVisibility: glossaries.visibility,
         ownerName: users.displayName,
       })
       .from(papers)
@@ -192,8 +291,10 @@ export const paperRoutes = new Hono<AppBindings>()
       .orderBy(desc(papers.createdAt));
 
     const paperIds = paperRows.map((r) => r.paper.id);
+    const ownedPaperIds = paperRows
+      .filter((r) => r.paper.userId === user.id)
+      .map((r) => r.paper.id);
     const tagsByPaper = new Map<string, string[]>();
-    const latestJobByPaper = new Map<string, typeof translationJobs.$inferSelect>();
 
     if (paperIds.length > 0) {
       const tagRows = await db
@@ -205,23 +306,17 @@ export const paperRoutes = new Hono<AppBindings>()
         list.push(tr.tag);
         tagsByPaper.set(tr.paperId, list);
       }
-
-      const jobRows = await db
-        .select()
-        .from(translationJobs)
-        .where(inArray(translationJobs.paperId, paperIds))
-        .orderBy(desc(translationJobs.createdAt));
-      for (const jr of jobRows) {
-        if (!latestJobByPaper.has(jr.paperId)) {
-          latestJobByPaper.set(jr.paperId, jr);
-        }
-      }
     }
 
+    const latestJobByPaper = await fetchLatestJobsByPaper(db, ownedPaperIds);
+
     const result: PaperSummary[] = [];
-    for (const { paper, glossaryName, ownerName } of paperRows) {
+    for (const row of paperRows) {
+      const { paper, ownerName } = row;
+      const isOwner = paper.userId === user.id;
       const tags = (tagsByPaper.get(paper.id) ?? []).sort();
-      if (favoriteOnly && !paper.isFavorite) continue;
+      // Favorites are owner-only on the papers table; never filter or leak another user's star.
+      if (favoriteOnly && (!isOwner || !paper.isFavorite)) continue;
       if (tagFilter && !tags.some((t) => t.toLowerCase() === tagFilter)) continue;
       if (
         q &&
@@ -232,22 +327,30 @@ export const paperRoutes = new Hono<AppBindings>()
         continue;
       }
 
-      const job = latestJobByPaper.get(paper.id) ?? null;
+      const maskedGlossary = maskGlossaryForRequester(
+        paper.glossaryId,
+        row.glossaryName,
+        row.glossaryOwnerId,
+        row.glossaryVisibility,
+        user.id,
+      );
+      const job = isOwner ? (latestJobByPaper.get(paper.id) ?? null) : null;
       result.push({
         id: paper.id,
         title: paper.title,
         originalFilename: paper.originalFilename,
         pageCount: paper.pageCount,
         status: paper.status as PaperStatus,
+        partialReady: paper.partialReady,
         translationStyle: paper.translationStyle as TranslationStyle,
-        glossaryId: paper.glossaryId,
-        glossaryName: glossaryName ?? null,
-        isFavorite: paper.isFavorite,
+        glossaryId: maskedGlossary.glossaryId,
+        glossaryName: maskedGlossary.glossaryName,
+        isFavorite: isOwner ? paper.isFavorite : false,
         visibility: paper.visibility as Visibility,
         ownerId: paper.userId,
         ownerName,
-        isOwner: paper.userId === user.id,
-        errorMessage: paper.errorMessage,
+        isOwner,
+        errorMessage: isOwner ? paper.errorMessage : null,
         tags,
         latestJob: job ? toJobSummary(job) : null,
         createdAt: paper.createdAt.toISOString(),
@@ -263,7 +366,26 @@ export const paperRoutes = new Hono<AppBindings>()
     const user = c.get("user");
     const config = c.get("config");
 
-    const formData = await c.req.formData();
+    const contentLengthHeader = c.req.header("content-length");
+    if (contentLengthHeader) {
+      const contentLength = Number(contentLengthHeader);
+      if (Number.isFinite(contentLength) && contentLength > config.maxUploadBytes + 2 * 1024 * 1024) {
+        return c.json(
+          {
+            error: `ファイルサイズが上限 (${Math.round(config.maxUploadBytes / 1024 / 1024)}MB) を超えています`,
+          },
+          413,
+        );
+      }
+    }
+
+    let formData: FormData;
+    try {
+      formData = await c.req.formData();
+    } catch {
+      return c.json({ error: "multipart/form-data 形式でアップロードしてください" }, 400);
+    }
+
     const file = formData.get("file");
     if (!(file instanceof File)) {
       return c.json({ error: "PDFファイルを指定してください" }, 400);
@@ -326,6 +448,95 @@ export const paperRoutes = new Hono<AppBindings>()
 
     await storage.putBuffer(pdfStorageKey, buffer);
 
+    // SHA-256 reuse: skip Docling parsing (or reuse translation immediately) when identical PDF exists.
+    let reusedIrKey: string | null = null;
+    let reusedPageCount = 0;
+    let instantReady = false;
+    try {
+      const donorRows = await db
+        .select()
+        .from(papers)
+        .where(
+          and(
+            eq(papers.fileSha256, fileSha256),
+            eq(papers.status, "ready"),
+            isNotNull(papers.irStorageKey),
+            or(eq(papers.userId, user.id), eq(papers.visibility, "lab")),
+          ),
+        )
+        .orderBy(desc(papers.updatedAt));
+
+      const donorIds = donorRows.map((d) => d.id);
+      const donorJobs =
+        donorIds.length > 0
+          ? await db
+              .selectDistinctOn([translationJobs.paperId], {
+                paperId: translationJobs.paperId,
+                glossarySnapshotJson: translationJobs.glossarySnapshotJson,
+              })
+              .from(translationJobs)
+              .where(
+                and(
+                  inArray(translationJobs.paperId, donorIds),
+                  eq(translationJobs.jobType, "full"),
+                  eq(translationJobs.status, "ready"),
+                ),
+              )
+              .orderBy(
+                translationJobs.paperId,
+                desc(translationJobs.completedAt),
+                desc(translationJobs.createdAt),
+              )
+          : [];
+      const donorSnapshotByPaper = new Map(
+        donorJobs.map((j) => [
+          j.paperId,
+          canonicalizeGlossarySnapshot(j.glossarySnapshotJson ?? []),
+        ]),
+      );
+      const targetSnapshotKey = canonicalizeGlossarySnapshot(glossarySnapshot);
+      const exactDonor = donorRows.find(
+        (d) =>
+          d.translationStyle === translationStyle &&
+          donorSnapshotByPaper.get(d.id) === targetSnapshotKey,
+      );
+      const donor = exactDonor ?? donorRows[0] ?? null;
+      if (donor && donor.irStorageKey && (await storage.exists(donor.irStorageKey))) {
+        const donorRaw = await storage.getBuffer(donor.irStorageKey);
+        const donorParsed = DocumentIRSchema.safeParse(JSON.parse(donorRaw.toString("utf-8")));
+        if (donorParsed.success) {
+          const targetIrKey = `papers/${paperId}/document.ir.json`;
+          await storage.copyPrefix(
+            `papers/${donor.id}/assets`,
+            `papers/${paperId}/assets`,
+          );
+          const clonedIr = exactDonor
+            ? { ...donorParsed.data, paper_id: paperId }
+            : stripTranslationsFromIr({ ...donorParsed.data, paper_id: paperId });
+          await storage.putBuffer(
+            targetIrKey,
+            Buffer.from(JSON.stringify(clonedIr, null, 2), "utf-8"),
+          );
+          reusedIrKey = targetIrKey;
+          reusedPageCount = donor.pageCount || donorParsed.data.metadata.page_count;
+          instantReady = Boolean(exactDonor);
+        }
+      }
+    } catch {
+      // Fall through to normal fresh pipeline if donor copy fails
+      await storage.deletePrefix(`papers/${paperId}/assets`).catch(() => undefined);
+      reusedIrKey = null;
+      reusedPageCount = 0;
+      instantReady = false;
+    }
+
+    const initialStatus: PaperStatus = instantReady ? "ready" : "queued";
+    const initialStage = instantReady
+      ? "同一PDFの既存訳を再利用"
+      : reusedIrKey
+        ? "同一PDFの解析結果を再利用して翻訳待機中"
+        : "キュー待機中";
+
     try {
       const created = await db.transaction(async (tx) => {
         const [paper] = await tx
@@ -337,7 +548,10 @@ export const paperRoutes = new Hono<AppBindings>()
             originalFilename,
             fileSha256,
             pdfStorageKey,
-            status: "queued",
+            irStorageKey: reusedIrKey,
+            pageCount: reusedPageCount,
+            status: initialStatus,
+            partialReady: instantReady,
             translationStyle,
             glossaryId,
             visibility: "private",
@@ -354,18 +568,22 @@ export const paperRoutes = new Hono<AppBindings>()
             .values(tags.map((tag) => ({ paperId: paper.id, tag })));
         }
 
+        const now = new Date();
         const [job] = await tx
           .insert(translationJobs)
           .values({
             paperId: paper.id,
             userId: user.id,
             jobType: "full",
-            status: "queued",
-            progressCurrent: 0,
-            progressTotal: 0,
-            stageMessage: "キュー待機中",
+            status: initialStatus,
+            progressCurrent: instantReady ? 1 : 0,
+            progressTotal: instantReady ? 1 : 0,
+            stageMessage: initialStage,
             glossarySnapshotJson: glossarySnapshot,
             translationStyle,
+            forceReparse: false,
+            startedAt: instantReady ? now : null,
+            completedAt: instantReady ? now : null,
           })
           .returning();
 
@@ -384,6 +602,7 @@ export const paperRoutes = new Hono<AppBindings>()
             originalFilename: created.paper.originalFilename,
             pageCount: created.paper.pageCount,
             status: created.paper.status as PaperStatus,
+            partialReady: created.paper.partialReady,
             translationStyle: created.paper.translationStyle as TranslationStyle,
             glossaryId: created.paper.glossaryId,
             glossaryName: null,
@@ -399,6 +618,8 @@ export const paperRoutes = new Hono<AppBindings>()
             updatedAt: created.paper.updatedAt.toISOString(),
           },
           jobId: created.job.id,
+          reused: Boolean(reusedIrKey),
+          instantReady,
         },
         201,
       );
@@ -425,13 +646,10 @@ export const paperRoutes = new Hono<AppBindings>()
       .from(paperTags)
       .where(eq(paperTags.paperId, id));
 
-    const jobRows = await db
-      .select()
-      .from(translationJobs)
-      .where(eq(translationJobs.paperId, id))
-      .orderBy(desc(translationJobs.createdAt))
-      .limit(1);
-    const job = jobRows[0] ?? null;
+    const latestJobMap = access.isOwner
+      ? await fetchLatestJobsByPaper(db, [id])
+      : new Map<string, JobRowLite>();
+    const job = latestJobMap.get(id) ?? null;
 
     return c.json({
       paper: {
@@ -440,15 +658,16 @@ export const paperRoutes = new Hono<AppBindings>()
         originalFilename: access.paper.originalFilename,
         pageCount: access.paper.pageCount,
         status: access.paper.status as PaperStatus,
+        partialReady: access.paper.partialReady,
         translationStyle: access.paper.translationStyle as TranslationStyle,
-        glossaryId: access.paper.glossaryId,
+        glossaryId: access.glossaryId,
         glossaryName: access.glossaryName,
-        isFavorite: access.paper.isFavorite,
+        isFavorite: access.isOwner ? access.paper.isFavorite : false,
         visibility: access.paper.visibility as Visibility,
         ownerId: access.paper.userId,
         ownerName: access.ownerName,
         isOwner: access.isOwner,
-        errorMessage: access.paper.errorMessage,
+        errorMessage: access.isOwner ? access.paper.errorMessage : null,
         tags: tagRows.map((t) => t.tag).sort(),
         latestJob: job ? toJobSummary(job) : null,
         createdAt: access.paper.createdAt.toISOString(),
@@ -471,6 +690,9 @@ export const paperRoutes = new Hono<AppBindings>()
     }
     if (!access.isOwner) {
       return c.json({ error: "この操作は所有者のみ実行できます" }, 403);
+    }
+    if (input.visibility === "lab" && access.paper.status !== "ready") {
+      return c.json({ error: "翻訳完了後の論文のみ研究室に共有できます" }, 400);
     }
 
     const updated = await db.transaction(async (tx) => {
@@ -547,19 +769,38 @@ export const paperRoutes = new Hono<AppBindings>()
     if (!access) {
       return c.json({ error: "論文が見つかりません" }, 404);
     }
-    if (!access.paper.irStorageKey || access.paper.status !== "ready") {
+    const readable =
+      access.paper.irStorageKey &&
+      (access.paper.status === "ready" ||
+        (access.paper.status === "translating" && access.paper.partialReady));
+    if (!readable || !access.paper.irStorageKey) {
       return c.json({ error: "翻訳結果がまだ準備できていません" }, 409);
     }
 
-    const raw = await storage.getBuffer(access.paper.irStorageKey);
-    const parsed = DocumentIRSchema.safeParse(JSON.parse(raw.toString("utf-8")));
+    let raw: Buffer;
+    try {
+      raw = await storage.getBuffer(access.paper.irStorageKey);
+    } catch {
+      return c.json({ error: "翻訳データファイルが見つかりません" }, 404);
+    }
+    let jsonObj: unknown;
+    try {
+      jsonObj = JSON.parse(raw.toString("utf-8"));
+    } catch {
+      return c.json({ error: "保存されたDocument IRの読み込みに失敗しました" }, 500);
+    }
+    const parsed = DocumentIRSchema.safeParse(jsonObj);
     if (!parsed.success) {
       return c.json(
         { error: "保存されたDocument IRのスキーマ検証に失敗しました" },
         500,
       );
     }
-    return c.json({ document: parsed.data });
+    return c.json({
+      document: parsed.data,
+      partial: access.paper.status !== "ready",
+      status: access.paper.status as PaperStatus,
+    });
   })
   .get("/:id/assets/:filename", async (c) => {
     const db = c.get("db");
@@ -593,7 +834,8 @@ export const paperRoutes = new Hono<AppBindings>()
     return new Response(new Uint8Array(buf), {
       headers: {
         "Content-Type": contentType,
-        "Cache-Control": "private, max-age=3600",
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
       },
     });
   })
@@ -686,6 +928,84 @@ export const paperRoutes = new Hono<AppBindings>()
       return c.json({ annotation: toAnnotationDto(row), deleted: false });
     },
   )
+  .patch(
+    "/:id/annotations/:blockId",
+    zValidator("json", PatchAnnotationInputSchema),
+    async (c) => {
+      const db = c.get("db");
+      const user = c.get("user");
+      const id = c.req.param("id");
+      const blockId = c.req.param("blockId");
+      if (!UUID_RE.test(id)) {
+        return c.json({ error: "論文が見つかりません" }, 404);
+      }
+      if (!BLOCK_ID_RE.test(blockId)) {
+        return c.json({ error: "不正なブロックIDです" }, 400);
+      }
+
+      const access = await fetchAccessiblePaper(db, id, user.id);
+      if (!access) {
+        return c.json({ error: "論文が見つかりません" }, 404);
+      }
+
+      const input = c.req.valid("json");
+      const result = await db.transaction(async (tx) => {
+        const existingRows = await tx
+          .select()
+          .from(blockAnnotations)
+          .where(
+            and(
+              eq(blockAnnotations.paperId, id),
+              eq(blockAnnotations.userId, user.id),
+              eq(blockAnnotations.blockId, blockId),
+            ),
+          )
+          .for("update")
+          .limit(1);
+        const existing = existingRows[0];
+        const nextColor = input.color ?? ((existing?.color as HighlightColor) || "none");
+        const nextNoteMd = input.noteMd ?? existing?.noteMd ?? "";
+
+        if (nextColor === "none" && nextNoteMd.trim() === "") {
+          if (existing) {
+            await tx.delete(blockAnnotations).where(eq(blockAnnotations.id, existing.id));
+          }
+          return { annotation: null, deleted: true };
+        }
+
+        const now = new Date();
+        const [row] = await tx
+          .insert(blockAnnotations)
+          .values({
+            paperId: id,
+            userId: user.id,
+            blockId,
+            color: nextColor,
+            noteMd: nextNoteMd,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: [
+              blockAnnotations.paperId,
+              blockAnnotations.userId,
+              blockAnnotations.blockId,
+            ],
+            set: {
+              color: nextColor,
+              noteMd: nextNoteMd,
+              updatedAt: now,
+            },
+          })
+          .returning();
+
+        if (!row) throw new Error("Failed to patch annotation");
+        return { annotation: toAnnotationDto(row), deleted: false };
+      });
+
+      return c.json(result);
+    },
+  )
   .delete("/:id/annotations/:blockId", async (c) => {
     const db = c.get("db");
     const user = c.get("user");
@@ -732,59 +1052,106 @@ export const paperRoutes = new Hono<AppBindings>()
       if (!access.isOwner) {
         return c.json({ error: "この操作は所有者のみ実行できます" }, 403);
       }
-      if (await hasActiveJob(db, id)) {
-        return c.json({ error: "この論文は現在処理中です" }, 409);
-      }
 
       const input = c.req.valid("json");
       const translationStyle = (input.translationStyle ??
         access.paper.translationStyle) as TranslationStyle;
       const glossaryId =
         input.glossaryId !== undefined ? input.glossaryId : access.paper.glossaryId;
+      const forceReparse = input.forceReparse ?? false;
 
       let glossarySnapshot: GlossarySnapshotItem[] = [];
       if (glossaryId) {
         const loaded = await loadGlossarySnapshot(db, glossaryId, user.id);
         if (!loaded.ok) {
-          return c.json({ error: "指定された用語集が見つかりません" }, 404);
+          if (input.glossaryId === undefined) {
+            glossarySnapshot = [];
+          } else {
+            return c.json({ error: "指定された用語集が見つかりません" }, 404);
+          }
+        } else {
+          glossarySnapshot = loaded.snapshot;
         }
-        glossarySnapshot = loaded.snapshot;
       }
 
-      const job = await db.transaction(async (tx) => {
-        await tx
-          .update(papers)
-          .set({
-            status: "queued",
-            translationStyle,
-            glossaryId,
-            errorMessage: null,
-            updatedAt: new Date(),
-          })
-          .where(eq(papers.id, id));
+      try {
+        const result = await db.transaction(async (tx) => {
+          const lockedRows = await tx
+            .select({
+              id: papers.id,
+              status: papers.status,
+              irStorageKey: papers.irStorageKey,
+              partialReady: papers.partialReady,
+            })
+            .from(papers)
+            .where(eq(papers.id, id))
+            .for("update")
+            .limit(1);
+          const locked = lockedRows[0];
+          if (!locked) return { kind: "not_found" as const };
 
-        const [createdJob] = await tx
-          .insert(translationJobs)
-          .values({
-            paperId: id,
-            userId: user.id,
-            jobType: "full",
-            status: "queued",
-            progressCurrent: 0,
-            progressTotal: 0,
-            stageMessage: "再翻訳キュー待機中",
-            glossarySnapshotJson: glossarySnapshot,
-            translationStyle,
-          })
-          .returning();
+          const activeRows = await tx
+            .select({ id: translationJobs.id })
+            .from(translationJobs)
+            .where(
+              and(
+                eq(translationJobs.paperId, id),
+                inArray(translationJobs.status, [...ACTIVE_STATUSES]),
+              ),
+            )
+            .limit(1);
+          if (activeRows.length > 0) {
+            return { kind: "conflict" as const };
+          }
 
-        if (!createdJob) {
-          throw new Error("Failed to enqueue retranslation job");
+          const keepPartial = Boolean(locked.irStorageKey) && locked.partialReady && !forceReparse;
+          await tx
+            .update(papers)
+            .set({
+              status: "queued",
+              partialReady: keepPartial,
+              translationStyle,
+              glossaryId,
+              errorMessage: null,
+              updatedAt: new Date(),
+            })
+            .where(eq(papers.id, id));
+
+          const [createdJob] = await tx
+            .insert(translationJobs)
+            .values({
+              paperId: id,
+              userId: user.id,
+              jobType: "full",
+              status: "queued",
+              progressCurrent: 0,
+              progressTotal: 0,
+              stageMessage: "再翻訳キュー待機中",
+              glossarySnapshotJson: glossarySnapshot,
+              translationStyle,
+              forceReparse,
+            })
+            .returning();
+
+          if (!createdJob) {
+            throw new Error("Failed to enqueue retranslation job");
+          }
+          return { kind: "ok" as const, job: createdJob };
+        });
+
+        if (result.kind === "not_found") {
+          return c.json({ error: "論文が見つかりません" }, 404);
         }
-        return createdJob;
-      });
-
-      return c.json({ jobId: job.id, job: toJobSummary(job) }, 202);
+        if (result.kind === "conflict") {
+          return c.json({ error: "この論文は現在処理中です" }, 409);
+        }
+        return c.json({ jobId: result.job.id, job: toJobSummary(result.job) }, 202);
+      } catch (err) {
+        if (isPgUniqueViolation(err)) {
+          return c.json({ error: "この論文は現在処理中です" }, 409);
+        }
+        throw err;
+      }
     },
   )
   .post(
@@ -813,11 +1180,13 @@ export const paperRoutes = new Hono<AppBindings>()
       if (!access.paper.irStorageKey || access.paper.status !== "ready") {
         return c.json({ error: "翻訳完了後に段落を再翻訳できます" }, 409);
       }
-      if (await hasActiveJob(db, id)) {
-        return c.json({ error: "この論文は現在処理中です" }, 409);
-      }
 
-      const raw = await storage.getBuffer(access.paper.irStorageKey);
+      let raw: Buffer;
+      try {
+        raw = await storage.getBuffer(access.paper.irStorageKey);
+      } catch {
+        return c.json({ error: "翻訳データファイルが見つかりません" }, 404);
+      }
       const parsed = DocumentIRSchema.safeParse(JSON.parse(raw.toString("utf-8")));
       if (!parsed.success) {
         return c.json(
@@ -843,34 +1212,79 @@ export const paperRoutes = new Hono<AppBindings>()
       if (glossaryId) {
         const loaded = await loadGlossarySnapshot(db, glossaryId, user.id);
         if (!loaded.ok) {
-          return c.json({ error: "指定された用語集が見つかりません" }, 404);
+          // If the paper's previously linked glossary was privatized by another user, fall back cleanly.
+          if (input.glossaryId === undefined) {
+            glossarySnapshot = [];
+          } else {
+            return c.json({ error: "指定された用語集が見つかりません" }, 404);
+          }
+        } else {
+          glossarySnapshot = loaded.snapshot;
         }
-        glossarySnapshot = loaded.snapshot;
       }
 
-      // Keep papers.status = 'ready' so the reader stays interactive while this block updates.
-      const [job] = await db
-        .insert(translationJobs)
-        .values({
-          paperId: id,
-          userId: user.id,
-          jobType: "block",
-          targetBlockId: blockId,
-          customContext: input.customContext ?? null,
-          status: "queued",
-          progressCurrent: 0,
-          progressTotal: 1,
-          stageMessage: "段落の再翻訳を待機中",
-          glossarySnapshotJson: glossarySnapshot,
-          translationStyle,
-        })
-        .returning();
+      try {
+        const result = await db.transaction(async (tx) => {
+          const lockedRows = await tx
+            .select({ id: papers.id, status: papers.status })
+            .from(papers)
+            .where(eq(papers.id, id))
+            .for("update")
+            .limit(1);
+          const locked = lockedRows[0];
+          if (!locked) return { kind: "not_found" as const };
+          if (locked.status !== "ready") return { kind: "not_ready" as const };
 
-      if (!job) {
-        return c.json({ error: "再翻訳ジョブの登録に失敗しました" }, 500);
+          const activeRows = await tx
+            .select({ id: translationJobs.id })
+            .from(translationJobs)
+            .where(
+              and(
+                eq(translationJobs.paperId, id),
+                inArray(translationJobs.status, [...ACTIVE_STATUSES]),
+              ),
+            )
+            .limit(1);
+          if (activeRows.length > 0) {
+            return { kind: "conflict" as const };
+          }
+
+          // Keep papers.status = 'ready' so the reader stays interactive while this block updates.
+          const [job] = await tx
+            .insert(translationJobs)
+            .values({
+              paperId: id,
+              userId: user.id,
+              jobType: "block",
+              targetBlockId: blockId,
+              customContext: input.customContext ?? null,
+              status: "queued",
+              progressCurrent: 0,
+              progressTotal: 1,
+              stageMessage: "段落の再翻訳を待機中",
+              glossarySnapshotJson: glossarySnapshot,
+              translationStyle,
+              forceReparse: false,
+            })
+            .returning();
+
+          if (!job) throw new Error("Failed to enqueue block retranslation job");
+          return { kind: "ok" as const, job };
+        });
+
+        if (result.kind === "not_found") {
+          return c.json({ error: "論文が見つかりません" }, 404);
+        }
+        if (result.kind === "not_ready" || result.kind === "conflict") {
+          return c.json({ error: "この論文は現在処理中です" }, 409);
+        }
+        return c.json({ jobId: result.job.id, job: toJobSummary(result.job) }, 202);
+      } catch (err) {
+        if (isPgUniqueViolation(err)) {
+          return c.json({ error: "この論文は現在処理中です" }, 409);
+        }
+        throw err;
       }
-
-      return c.json({ jobId: job.id, job: toJobSummary(job) }, 202);
     },
   )
   .get("/:id/export.html", async (c) => {
@@ -903,8 +1317,18 @@ export const paperRoutes = new Hono<AppBindings>()
           )
       : [];
 
-    const raw = await storage.getBuffer(access.paper.irStorageKey);
-    const doc = DocumentIRSchema.parse(JSON.parse(raw.toString("utf-8")));
+    let raw: Buffer;
+    try {
+      raw = await storage.getBuffer(access.paper.irStorageKey);
+    } catch {
+      return c.json({ error: "翻訳データファイルが見つかりません" }, 404);
+    }
+    let doc;
+    try {
+      doc = DocumentIRSchema.parse(JSON.parse(raw.toString("utf-8")));
+    } catch {
+      return c.json({ error: "保存されたDocument IRのスキーマ検証に失敗しました" }, 500);
+    }
     const html = await exportPaperToStandaloneHtml(
       doc,
       storage,
@@ -916,6 +1340,7 @@ export const paperRoutes = new Hono<AppBindings>()
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Content-Disposition": `attachment; filename="${filename}"`,
+        "X-Content-Type-Options": "nosniff",
       },
     });
   });

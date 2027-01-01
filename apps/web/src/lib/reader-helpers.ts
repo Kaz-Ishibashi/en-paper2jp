@@ -8,17 +8,29 @@ export interface TextSegment {
 }
 
 const MATH_TOKEN_RE =
-  /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?!\s)(?:\\.|[^$\\])+?(?<!\s)\$)/g;
+  /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|(?<!\\)\$(?!\s)(?:\\.|[^$\\])+?(?<!\s)(?<!\\)\$)/g;
+
+function looksLikeCurrencyPair(raw: string): boolean {
+  if (!raw.startsWith("$") || raw.startsWith("$$")) return false;
+  const inner = raw.slice(1, -1);
+  if (/^\d[\d.,\s]*$/.test(inner)) return true;
+  if (/^\d[\d.,]*\s*(?:[-–—/,]|to|and|or|per)\s*$/i.test(inner)) return true;
+  if (/\d[\d.,]*\s+[a-zA-Z]{2,}\s+.*\s+(?:and|or|to|vs\.?)\s*$/i.test(inner)) return true;
+  return false;
+}
 
 export function splitMathSegments(text: string): TextSegment[] {
   const segments: TextSegment[] = [];
   let cursor = 0;
   for (const match of text.matchAll(MATH_TOKEN_RE)) {
     const idx = match.index ?? 0;
+    const raw = match[0];
+    if (looksLikeCurrencyPair(raw)) {
+      continue;
+    }
     if (idx > cursor) {
       segments.push({ type: "text", value: text.slice(cursor, idx) });
     }
-    const raw = match[0];
     if (raw.startsWith("$$") && raw.endsWith("$$")) {
       segments.push({ type: "display-math", value: raw.slice(2, -2).trim() });
     } else if (raw.startsWith("\\[") && raw.endsWith("\\]")) {

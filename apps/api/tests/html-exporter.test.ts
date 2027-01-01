@@ -3,7 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { DocumentIR } from "@en-paper2jp/schema";
-import { exportPaperToStandaloneHtml } from "../src/exporter/html-exporter.js";
+import {
+  exportPaperToStandaloneHtml,
+  renderMathAndText,
+  renderSafeNoteMarkdown,
+} from "../src/exporter/html-exporter.js";
 import { LocalVolumeStorage } from "../src/storage/local.js";
 
 // Minimal 1x1 PNG buffer
@@ -263,6 +267,137 @@ describe("exportPaperToStandaloneHtml", () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("renders numeric/untranslated table cells as cell-neutral, deduplicates Base64 images, and sets CSP", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "paper2jp-p25-"));
+    try {
+      const storage = new LocalVolumeStorage(tmpDir);
+      await storage.putBuffer("papers/p25/assets/fig_1.png", TINY_PNG);
+
+      const doc: DocumentIR = {
+        schema_version: "1.0",
+        paper_id: "p25",
+        metadata: {
+          title_en: "Phase 2.5 Export",
+          title_ja: "Phase 2.5 出力",
+          abstract_en: "",
+          abstract_ja: "",
+          page_count: 1,
+          parser_backend: "docling",
+          translator_backend: "mock",
+          translation_model: "mock-plamo-3",
+          translation_style: "plain",
+        },
+        sections: [],
+        blocks: [
+          {
+            id: "b_1",
+            order: 0,
+            kind: "paragraph",
+            level: null,
+            section_id: null,
+            page: 1,
+            source_en: "See Fig. 1 and Table 1.",
+            target_ja: "図1および表1を参照。",
+            latex: null,
+            skip_translation: false,
+            mentions: [
+              { asset_id: "fig_1", label: "Fig. 1", start: 4, end: 10 },
+              { asset_id: "tab_1", label: "Table 1", start: 15, end: 22 },
+            ],
+          },
+          {
+            id: "b_2",
+            order: 1,
+            kind: "paragraph",
+            level: null,
+            section_id: null,
+            page: 1,
+            source_en: "Following paragraph.",
+            target_ja: "後続段落である。",
+            latex: null,
+            skip_translation: false,
+            mentions: [],
+          },
+        ],
+        assets: [
+          {
+            id: "fig_1",
+            kind: "figure",
+            label: "Fig. 1",
+            canonical_key: "figure:1",
+            original_after_block_id: "b_2",
+            first_mention_block_id: "b_1",
+            page: 1,
+            caption_en: "Fig. 1: Diagram.",
+            caption_ja: "図1: 図解。",
+            image_path: "fig_1.png",
+            table_headers_en: [],
+            table_headers_ja: [],
+            table_rows_en: [],
+            table_rows_ja: [],
+          },
+          {
+            id: "tab_1",
+            kind: "table",
+            label: "Table 1",
+            canonical_key: "table:1",
+            original_after_block_id: "b_2",
+            first_mention_block_id: "b_1",
+            page: 1,
+            caption_en: "Table 1: Scores.",
+            caption_ja: "表1: スコア。",
+            image_path: null,
+            table_headers_en: ["Method", "Score"],
+            table_headers_ja: ["手法", "Score"],
+            table_rows_en: [
+              ["Baseline", "0.92"],
+              ["Proposed", "p < 0.001"],
+              ["Other", "NA"],
+            ],
+            table_rows_ja: [
+              ["ベースライン", "0.92"],
+              ["提案手法", ""],
+              ["その他", "NA"],
+            ],
+          },
+        ],
+      };
+
+      const html = await exportPaperToStandaloneHtml(doc, storage);
+      expect(html).toContain('<meta http-equiv="Content-Security-Policy"');
+
+      // Single-copy Base64 figure: source has data URI once, duplicate placement uses data-img-clone
+      const dataUriMatches = html.match(/data:image\/png;base64,/g) ?? [];
+      expect(dataUriMatches).toHaveLength(1);
+      expect(html).toContain("data-img-source=");
+      expect(html).toContain("data-img-clone=");
+
+      // Numeric / untranslated cells use .cell-neutral; translated cells use .lang-en + .lang-ja
+      expect(html).toContain('<div class="cell-neutral">0.92</div>');
+      expect(html).toContain('<div class="cell-neutral">p &lt; 0.001</div>');
+      expect(html).toContain('<div class="cell-neutral">NA</div>');
+      expect(html).toContain('<div class="lang-en">Baseline</div><div class="lang-ja cell-ja">ベースライン</div>');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("renders single-pass Markdown and skips currency or escaped dollars in math", () => {
+    const mdHtml = renderSafeNoteMarkdown("`a **b` c** and a*b*c");
+    expect(mdHtml).toContain("<code>a **b</code> c**");
+    expect(mdHtml).not.toContain("<strong>");
+    expect(mdHtml).toContain("a*b*c");
+    expect(mdHtml).not.toContain("<em>");
+
+    const mathHtml = renderMathAndText(
+      "Cost is $100-$200, or $10 per sample and $20, escaped \\$5, math $E = mc^2$.",
+    );
+    expect(mathHtml).toContain("$100-$200");
+    expect(mathHtml).toContain("$10 per sample and $20");
+    expect(mathHtml).toContain("\\$5");
+    expect(mathHtml).toContain("<math");
   });
 });
 

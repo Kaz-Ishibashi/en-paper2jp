@@ -8,6 +8,8 @@ import type {
 } from "@en-paper2jp/schema";
 import type { StorageAdapter } from "../storage/interface.js";
 
+const SAFE_ASSET_NAME_RE = /^[a-zA-Z0-9._-]+$/;
+
 export function escapeHtml(input: string): string {
   return input
     .replace(/&/g, "&amp;")
@@ -17,15 +19,45 @@ export function escapeHtml(input: string): string {
     .replace(/'/g, "&#39;");
 }
 
-function formatInlineNoteMarkdown(escaped: string): string {
-  return escaped
-    .replace(/`([^`]+)`/g, "<code>$1</code>")
-    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,;:!?]|$)/g, "$1<em>$2</em>");
+function escapeJsonForScript(obj: unknown): string {
+  return JSON.stringify(obj)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
+function formatInlineNoteMarkdown(raw: string): string {
+  const tokenRe =
+    /(`[^`\n]+`|\*\*[^*\n]+\*\*|(?<![a-zA-Z0-9*])\*[^*\s](?:[^*\n]*[^*\s])?\*(?![a-zA-Z0-9*]))/g;
+  let out = "";
+  let lastIndex = 0;
+  for (const match of raw.matchAll(tokenRe)) {
+    const start = match.index ?? 0;
+    if (start > lastIndex) {
+      out += escapeHtml(raw.slice(lastIndex, start));
+    }
+    const token = match[0];
+    if (token.startsWith("`") && token.endsWith("`")) {
+      out += `<code>${escapeHtml(token.slice(1, -1))}</code>`;
+    } else if (token.startsWith("**") && token.endsWith("**")) {
+      out += `<strong>${escapeHtml(token.slice(2, -2))}</strong>`;
+    } else if (token.startsWith("*") && token.endsWith("*")) {
+      out += `<em>${escapeHtml(token.slice(1, -1))}</em>`;
+    } else {
+      out += escapeHtml(token);
+    }
+    lastIndex = start + token.length;
+  }
+  if (lastIndex < raw.length) {
+    out += escapeHtml(raw.slice(lastIndex));
+  }
+  return out;
 }
 
 export function renderSafeNoteMarkdown(md: string): string {
-  const lines = escapeHtml(md.replace(/\r\n/g, "\n")).split("\n");
+  const lines = md.replace(/\r\n/g, "\n").split("\n");
   const out: string[] = [];
   let inList = false;
 
@@ -62,33 +94,47 @@ function renderLatexToMathML(latex: string, displayMode: boolean): string {
       throwOnError: false,
       strict: "ignore",
       trust: false,
+      maxSize: 10,
+      maxExpand: 1000,
     });
   } catch {
     return `<code class="math-fallback">${escapeHtml(latex)}</code>`;
   }
 }
 
-const MATH_TOKEN_RE = /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?!\s)(?:\\.|[^$\\])+?(?<!\s)\$)/g;
+// Exclude escaped \$ and obvious currency pairs like "$100-$200" or "$10 per sample and $20".
+const MATH_TOKEN_RE =
+  /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|(?<!\\)\$(?!\s)(?:\\.|[^$\\])+?(?<!\s)(?<!\\)\$)/g;
+
+function looksLikeCurrencyPair(raw: string): boolean {
+  if (!raw.startsWith("$") || raw.startsWith("$$")) return false;
+  const inner = raw.slice(1, -1);
+  if (/^\d[\d.,\s]*$/.test(inner)) return true;
+  if (/^\d[\d.,]*\s*(?:[-–—/,]|to|and|or|per)\s*$/i.test(inner)) return true;
+  if (/\d[\d.,]*\s+[a-zA-Z]{2,}\s+.*\s+(?:and|or|to|vs\.?)\s*$/i.test(inner)) return true;
+  return false;
+}
 
 export function renderMathAndText(text: string): string {
   let out = "";
   let lastIndex = 0;
   for (const match of text.matchAll(MATH_TOKEN_RE)) {
     const idx = match.index ?? 0;
+    const raw = match[0];
+    if (looksLikeCurrencyPair(raw)) {
+      continue;
+    }
     if (idx > lastIndex) {
       out += escapeHtml(text.slice(lastIndex, idx));
     }
-    const raw = match[0];
     if (raw.startsWith("$$") && raw.endsWith("$$")) {
       out += `<span class="math-display">${renderLatexToMathML(raw.slice(2, -2).trim(), true)}</span>`;
     } else if (raw.startsWith("\\[") && raw.endsWith("\\]")) {
       out += `<span class="math-display">${renderLatexToMathML(raw.slice(2, -2).trim(), true)}</span>`;
     } else if (raw.startsWith("\\(") && raw.endsWith("\\)")) {
       out += `<span class="math-inline">${renderLatexToMathML(raw.slice(2, -2).trim(), false)}</span>`;
-    } else if (raw.startsWith("$") && raw.endsWith("$")) {
-      out += `<span class="math-inline">${renderLatexToMathML(raw.slice(1, -1).trim(), false)}</span>`;
     } else {
-      out += escapeHtml(raw);
+      out += `<span class="math-inline">${renderLatexToMathML(raw.slice(1, -1).trim(), false)}</span>`;
     }
     lastIndex = idx + raw.length;
   }
@@ -105,16 +151,17 @@ function renderEnWithMentions(text: string, mentions: AssetMention[]): string {
   const sorted = [...mentions]
     .filter((m) => m.start >= 0 && m.end > m.start && m.end <= text.length)
     .sort((a, b) => a.start - b.start);
+
   let out = "";
   let cursor = 0;
-  for (const mention of sorted) {
-    if (mention.start < cursor) continue;
-    if (mention.start > cursor) {
-      out += renderMathAndText(text.slice(cursor, mention.start));
+  for (const m of sorted) {
+    if (m.start < cursor) continue;
+    if (m.start > cursor) {
+      out += renderMathAndText(text.slice(cursor, m.start));
     }
-    const rawLabel = text.slice(mention.start, mention.end);
-    out += `<button type="button" class="cite-chip" data-open-asset="${escapeHtml(mention.asset_id)}" aria-label="${escapeHtml(mention.label)} を表示">${escapeHtml(rawLabel)}</button>`;
-    cursor = mention.end;
+    const labelText = text.slice(m.start, m.end);
+    out += `<button type="button" class="cite-chip" data-open-asset="${escapeHtml(m.asset_id)}">${escapeHtml(labelText)}</button>`;
+    cursor = m.end;
   }
   if (cursor < text.length) {
     out += renderMathAndText(text.slice(cursor));
@@ -125,6 +172,7 @@ function renderEnWithMentions(text: string, mentions: AssetMention[]): string {
 function renderJaWithMentions(text: string, mentions: AssetMention[]): string {
   let rendered = renderMathAndText(text);
   if (!mentions || mentions.length === 0) return rendered;
+
   const seen = new Set<string>();
   const chips: string[] = [];
   for (const m of mentions) {
@@ -146,50 +194,25 @@ async function loadImageDataUri(
   asset: DocumentAsset,
 ): Promise<string | null> {
   if (!asset.image_path) return null;
-  const safeName = asset.image_path.replace(/^\/+/, "");
-  if (safeName.includes("..")) return null;
-  const key = safeName.includes("/")
-    ? `papers/${paperId}/${safeName}`
-    : `papers/${paperId}/assets/${safeName}`;
+  const baseName = asset.image_path.replace(/^\/+/, "");
+  if (!SAFE_ASSET_NAME_RE.test(baseName) || baseName.includes("..")) return null;
+  const key = `papers/${paperId}/assets/${baseName}`;
   const exists = await storage.exists(key);
   if (!exists) return null;
   const buf = await storage.getBuffer(key);
-  const ext = safeName.toLowerCase().endsWith(".jpg") || safeName.toLowerCase().endsWith(".jpeg")
-    ? "image/jpeg"
-    : "image/png";
+  const ext =
+    baseName.toLowerCase().endsWith(".jpg") || baseName.toLowerCase().endsWith(".jpeg")
+      ? "image/jpeg"
+      : "image/png";
   return `data:${ext};base64,${buf.toString("base64")}`;
 }
 
-function renderAssetHtml(
-  asset: DocumentAsset,
-  imageDataUri: string | null,
-  placementClass: string,
-  originHint: string,
-): string {
-  const headerHtml = `
-    <div class="asset-head">
-      <span class="asset-badge">${escapeHtml(asset.kind === "figure" ? "FIGURE" : "TABLE")}</span>
-      <span class="asset-label">${escapeHtml(asset.label)}</span>
-      <span class="asset-page">p.${asset.page}</span>
-      <span class="asset-origin">${escapeHtml(originHint)}</span>
-    </div>
-  `;
-
-  const bodyHtml =
-    asset.kind === "figure"
-      ? imageDataUri
-        ? `<div class="figure-frame"><img src="${imageDataUri}" alt="${escapeHtml(asset.label)}" data-open-asset="${escapeHtml(asset.id)}" /></div>`
-        : `<div class="figure-empty">画像データなし（${escapeHtml(asset.label)}）</div>`
-      : renderTableHtml(asset);
-
-  const captionHtml = `
-    <figcaption class="asset-caption">
-      <div class="lang-en">${renderMathAndText(asset.caption_en)}</div>
-      <div class="lang-ja">${renderMathAndText(asset.caption_ja)}</div>
-    </figcaption>
-  `;
-
-  return `<figure class="asset-card ${placementClass}" data-asset-card="${escapeHtml(asset.id)}">${headerHtml}${bodyHtml}${captionHtml}</figure>`;
+function renderTableCellContent(en: string, ja: string): string {
+  // Keep numeric/untranslated cells visible across both, English-only, and Japanese-only modes.
+  if (!ja || ja === en) {
+    return `<div class="cell-neutral">${renderMathAndText(en)}</div>`;
+  }
+  return `<div class="lang-en">${renderMathAndText(en)}</div><div class="lang-ja cell-ja">${renderMathAndText(ja)}</div>`;
 }
 
 function renderTableHtml(asset: DocumentAsset): string {
@@ -210,11 +233,7 @@ function renderTableHtml(asset: DocumentAsset): string {
   if (headersEn.length > 0 || headersJa.length > 0) {
     thead += "<thead><tr>";
     for (let i = 0; i < maxCols; i++) {
-      const en = headersEn[i] ?? "";
-      const ja = headersJa[i] ?? "";
-      thead += `<th><div class="lang-en">${renderMathAndText(en)}</div>${
-        ja && ja !== en ? `<div class="lang-ja cell-ja">${renderMathAndText(ja)}</div>` : ""
-      }</th>`;
+      thead += `<th scope="col">${renderTableCellContent(headersEn[i] ?? "", headersJa[i] ?? "")}</th>`;
     }
     thead += "</tr></thead>";
   }
@@ -226,11 +245,7 @@ function renderTableHtml(asset: DocumentAsset): string {
     const rowJa = asset.table_rows_ja[r] ?? [];
     tbody += "<tr>";
     for (let c = 0; c < maxCols; c++) {
-      const en = rowEn[c] ?? "";
-      const ja = rowJa[c] ?? "";
-      tbody += `<td><div class="lang-en">${renderMathAndText(en)}</div>${
-        ja && ja !== en ? `<div class="lang-ja cell-ja">${renderMathAndText(ja)}</div>` : ""
-      }</td>`;
+      tbody += `<td>${renderTableCellContent(rowEn[c] ?? "", rowJa[c] ?? "")}</td>`;
     }
     tbody += "</tr>";
   }
@@ -239,19 +254,48 @@ function renderTableHtml(asset: DocumentAsset): string {
   return `<div class="table-scroll"><table class="paper-table">${thead}${tbody}</table></div>`;
 }
 
+function renderAssetHtml(
+  asset: DocumentAsset,
+  imageDataUri: string | null,
+  placementClass: string,
+  originHint: string,
+  isPrimaryImageCopy: boolean,
+): string {
+  const headerHtml = `
+    <div class="asset-head">
+      <span class="asset-badge">${escapeHtml(asset.kind === "figure" ? "FIGURE" : "TABLE")}</span>
+      <span class="asset-label">${escapeHtml(asset.label)}</span>
+      <span class="asset-page">p.${asset.page}</span>
+      <span class="asset-origin">${escapeHtml(originHint)}</span>
+    </div>
+  `;
+
+  const imgAttrs = isPrimaryImageCopy
+    ? `src="${imageDataUri}" data-img-source="${escapeHtml(asset.id)}"`
+    : `data-img-clone="${escapeHtml(asset.id)}"`;
+
+  const bodyHtml =
+    asset.kind === "figure"
+      ? imageDataUri
+        ? `<div class="figure-frame"><button type="button" class="figure-zoom-btn" data-open-asset="${escapeHtml(asset.id)}" aria-label="${escapeHtml(asset.label)} を拡大表示"><img ${imgAttrs} alt="${escapeHtml(asset.label)}" /></button></div>`
+        : `<div class="figure-empty">画像データなし（${escapeHtml(asset.label)}）</div>`
+      : renderTableHtml(asset);
+
+  const captionJa = asset.caption_ja || asset.caption_en;
+  const captionHtml = `
+    <figcaption class="asset-caption">
+      <div class="lang-en">${renderMathAndText(asset.caption_en)}</div>
+      <div class="lang-ja">${renderMathAndText(captionJa)}</div>
+    </figcaption>
+  `;
+
+  return `<figure class="asset-card ${placementClass}" data-asset-card="${escapeHtml(asset.id)}">${headerHtml}${bodyHtml}${captionHtml}</figure>`;
+}
+
 function renderBlockHtml(
   block: DocumentBlock,
   annotation?: BlockAnnotation,
 ): string {
-  if (block.id === "b_front") {
-    return `
-      <details class="references-panel" style="margin: 0 0 1.25rem;" id="b_front">
-        <summary>著者・所属・書誌情報（原文）</summary>
-        <div style="margin-top: 0.65rem; font-family: var(--font-serif); font-size: 0.85rem; color: var(--ink-muted); white-space: pre-line; line-height: 1.6;">${escapeHtml(block.source_en)}</div>
-      </details>
-    `;
-  }
-
   const hlAttr =
     annotation && annotation.color !== "none"
       ? ` data-highlight="${escapeHtml(annotation.color)}"`
@@ -261,13 +305,23 @@ function renderBlockHtml(
       ? `<aside class="block-note-card"><div class="block-note-label">研究メモ</div><div class="block-note-body">${renderSafeNoteMarkdown(annotation.noteMd)}</div></aside>`
       : "";
 
+  if (block.id === "b_front") {
+    return `
+      <details class="references-panel" style="margin: 0 0 1.25rem;" id="b_front"${hlAttr}>
+        <summary>著者・所属・書誌情報（原文）</summary>
+        <div style="margin-top: 0.65rem; font-family: var(--font-serif); font-size: 0.85rem; color: var(--ink-muted); white-space: pre-line; line-height: 1.6;">${escapeHtml(block.source_en)}</div>
+        ${noteHtml}
+      </details>
+    `;
+  }
+
   if (block.kind === "heading") {
     const lvl = Math.min(4, Math.max(2, block.level ?? 2));
     return `
       <section class="block block-heading" id="${escapeHtml(block.id)}" data-page="${block.page}"${hlAttr}>
         <div class="bilingual-pair">
-          <div class="lang-en"><h${lvl}>${escapeHtml(block.source_en)}</h${lvl}></div>
-          <div class="lang-ja"><h${lvl}>${escapeHtml(block.target_ja || block.source_en)}</h${lvl}></div>
+          <div class="lang-en"><h${lvl}>${renderMathAndText(block.source_en)}</h${lvl}></div>
+          <div class="lang-ja"><h${lvl}>${renderMathAndText(block.target_ja || block.source_en)}</h${lvl}></div>
         </div>
         ${noteHtml}
       </section>
@@ -360,7 +414,7 @@ export async function exportPaperToStandaloneHtml(
     .filter((s) => !s.is_references)
     .map(
       (s) =>
-        `<a class="toc-link toc-l${Math.min(3, s.level)}" href="#${escapeHtml(s.block_id)}">${escapeHtml(s.title_ja || s.title_en)}</a>`,
+        `<a class="toc-link toc-l${Math.min(3, s.level)}" href="#${escapeHtml(s.block_id)}"><span class="lang-en">${renderMathAndText(s.title_en)}</span><span class="lang-ja">${renderMathAndText(s.title_ja || s.title_en)}</span></a>`,
     )
     .join("");
 
@@ -369,27 +423,55 @@ export async function exportPaperToStandaloneHtml(
     renderedBlocks.push(renderBlockHtml(block, annotationByBlock.get(block.id)));
 
     for (const asset of anchoredAfter.get(block.id) ?? []) {
-      const hint = asset.first_mention_block_id ? "言及箇所の直下に配置" : "元の出現順";
+      const hint =
+        asset.first_mention_block_id === block.id ? "言及箇所の直下に配置" : "元の出現順";
       renderedBlocks.push(
-        renderAssetHtml(asset, imageUriMap.get(asset.id) ?? null, "placement-anchored", hint),
+        renderAssetHtml(
+          asset,
+          imageUriMap.get(asset.id) ?? null,
+          "placement-anchored",
+          hint,
+          true,
+        ),
       );
     }
 
     for (const asset of originalAfter.get(block.id) ?? []) {
       renderedBlocks.push(
-        renderAssetHtml(asset, imageUriMap.get(asset.id) ?? null, "placement-original", "元の出現順"),
+        renderAssetHtml(
+          asset,
+          imageUriMap.get(asset.id) ?? null,
+          "placement-original",
+          "元の出現順",
+          false,
+        ),
       );
     }
   }
 
   for (const asset of unplacedAnchoredAssets) {
     renderedBlocks.push(
-      renderAssetHtml(asset, imageUriMap.get(asset.id) ?? null, "placement-anchored", "末尾に配置"),
+      renderAssetHtml(
+        asset,
+        imageUriMap.get(asset.id) ?? null,
+        "placement-anchored",
+        "末尾に配置",
+        true,
+      ),
     );
   }
   for (const asset of unplacedOriginalAssets) {
+    const origHint = asset.original_after_block_id
+      ? "元の出現順（参考文献後）"
+      : "元の出現順（末尾）";
     renderedBlocks.push(
-      renderAssetHtml(asset, imageUriMap.get(asset.id) ?? null, "placement-original", "元の出現順（参考文献後）"),
+      renderAssetHtml(
+        asset,
+        imageUriMap.get(asset.id) ?? null,
+        "placement-original",
+        origHint,
+        false,
+      ),
     );
   }
 
@@ -405,22 +487,25 @@ export async function exportPaperToStandaloneHtml(
     `
       : "";
 
-  // Reuse inline <img src="data:..."> from the DOM in the lightbox modal instead of
-  // duplicating multi-hundred-KB Base64 PNG strings inside JS JSON.
-  const modalAssetsPayload = JSON.stringify(
+  // Single-copy Base64 images in DOM + pre-rendered MathML captions in modal metadata.
+  const modalAssetsPayload = escapeJsonForScript(
     doc.assets.map((asset) => ({
       id: asset.id,
       kind: asset.kind,
       label: asset.label,
       page: asset.page,
-      caption_en: asset.caption_en,
-      caption_ja: asset.caption_ja,
+      hasImage: Boolean(imageUriMap.get(asset.id)),
+      captionEnHtml: renderMathAndText(asset.caption_en),
+      captionJaHtml: renderMathAndText(asset.caption_ja || asset.caption_en),
       tableHtml: asset.kind === "table" ? renderTableHtml(asset) : "",
     })),
-  ).replace(/</g, "\\u003c");
+  );
 
-  const titleSafe = escapeHtml(doc.metadata.title_en || "Untitled Paper");
-  const titleJaSafe = escapeHtml(doc.metadata.title_ja || "");
+  const titleText = escapeHtml(doc.metadata.title_en || "Untitled Paper");
+  const titleEnHtml = renderMathAndText(doc.metadata.title_en || "Untitled Paper");
+  const titleJaHtml = doc.metadata.title_ja
+    ? renderMathAndText(doc.metadata.title_ja)
+    : "";
   const abstractHtml =
     doc.metadata.abstract_en || doc.metadata.abstract_ja
       ? `
@@ -439,7 +524,8 @@ export async function exportPaperToStandaloneHtml(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${titleSafe} — en-paper2jp 対訳HTML</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
+  <title>${titleText} — en-paper2jp 対訳HTML</title>
   <style>
     :root {
       --bg: #f8f7f4;
@@ -452,8 +538,8 @@ export async function exportPaperToStandaloneHtml(
       --accent-soft: #e6f0f1;
       --cite: #9a5b13;
       --cite-soft: #f8efe2;
-      --font-sans: "Inter", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Noto Sans CJK JP", system-ui, sans-serif;
-      --font-serif: "Source Serif 4", Georgia, "Times New Roman", serif;
+      --font-sans: "Hiragino Kaku Gothic ProN", "Yu Gothic", "Noto Sans CJK JP", system-ui, sans-serif;
+      --font-serif: Georgia, "Times New Roman", serif;
       --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
     * { box-sizing: border-box; }
@@ -475,7 +561,7 @@ export async function exportPaperToStandaloneHtml(
       justify-content: space-between;
       gap: 0.75rem;
       padding: 0.7rem 1.25rem;
-      background: rgba(248, 247, 244, 0.94);
+      background: rgba(248, 247, 244, 0.96);
       backdrop-filter: blur(8px);
       border-bottom: 1px solid var(--border);
     }
@@ -549,12 +635,13 @@ export async function exportPaperToStandaloneHtml(
       border-radius: 5px;
       line-height: 1.4;
     }
+    .toc-link .lang-en { display: none; }
+    body[data-lang="en"] .toc-link .lang-en { display: inline; }
+    body[data-lang="en"] .toc-link .lang-ja { display: none; }
     .toc-link:hover { background: var(--surface-soft); color: var(--accent); }
     .toc-l2 { padding-left: 0.9rem; }
     .toc-l3 { padding-left: 1.45rem; font-size: 0.78rem; }
-    main.paper {
-      min-width: 0;
-    }
+    main.paper { min-width: 0; }
     .paper-header {
       background: var(--surface);
       border: 1px solid var(--border);
@@ -600,6 +687,7 @@ export async function exportPaperToStandaloneHtml(
       border-radius: 10px;
       padding: 1rem 1.35rem;
       margin-bottom: 0.75rem;
+      scroll-margin-top: 4.5rem;
     }
     .block-heading {
       background: transparent;
@@ -640,7 +728,14 @@ export async function exportPaperToStandaloneHtml(
       line-height: 1.82;
       color: var(--ink);
     }
+    .cell-neutral {
+      font-family: var(--font-sans);
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+    }
     .lang-en p, .lang-ja p { margin: 0; }
+    .math-display { display: block; overflow-x: auto; margin: 0.45rem 0; text-align: center; }
+    math annotation { display: none; }
     .block-formula {
       overflow-x: auto;
       text-align: center;
@@ -708,11 +803,20 @@ export async function exportPaperToStandaloneHtml(
       border-radius: 8px;
       padding: 0.65rem;
     }
+    .figure-zoom-btn {
+      border: 0;
+      background: transparent;
+      padding: 0;
+      margin: 0;
+      cursor: zoom-in;
+      display: inline-block;
+      max-width: 100%;
+    }
     .figure-frame img {
       max-width: 100%;
       max-height: 520px;
       height: auto;
-      cursor: zoom-in;
+      display: block;
       border-radius: 4px;
     }
     .figure-empty {
@@ -800,7 +904,7 @@ export async function exportPaperToStandaloneHtml(
       font: inherit;
       font-size: 0.82rem;
     }
-    .modal-body img { max-width: 100%; height: auto; display: block; margin: 0 auto; }
+    .modal-body img { max-width: 100%; height: auto; display: block; margin: 0 auto 0.75rem; }
     .toggle-btn {
       border: 1px solid var(--border);
       background: var(--surface);
@@ -824,7 +928,7 @@ export async function exportPaperToStandaloneHtml(
     .block-note-card {
       margin-top: 0.85rem;
       padding: 0.65rem 0.9rem;
-      background: rgba(255, 255, 255, 0.72);
+      background: rgba(255, 255, 255, 0.76);
       border-left: 3px solid var(--accent);
       border-radius: 0 6px 6px 0;
       font-size: 0.86rem;
@@ -865,13 +969,14 @@ export async function exportPaperToStandaloneHtml(
     }
     @media print {
       .toolbar, .toc, .modal-backdrop { display: none !important; }
-      body { background: #fff; }
-      .page-shell { display: block; padding: 0; }
-      .block, .asset-card, .paper-header, .abstract-card {
-        border-color: #d6d3cd;
-        break-inside: avoid;
-        box-shadow: none;
+      body {
+        background: #fff;
+        print-color-adjust: exact;
+        -webkit-print-color-adjust: exact;
       }
+      .page-shell { display: block; padding: 0; }
+      .paper-header, .abstract-card { border-color: #d6d3cd; box-shadow: none; }
+      .block, .asset-card { border-color: #d6d3cd; box-shadow: none; }
     }
   </style>
 </head>
@@ -880,19 +985,19 @@ export async function exportPaperToStandaloneHtml(
     <div class="brand">en-paper2jp · オフライン対訳HTML</div>
     <div class="controls">
       <div class="seg" role="group" aria-label="レイアウト">
-        <button type="button" class="active" data-set-layout="side-by-side">左右並列</button>
-        <button type="button" data-set-layout="interleaved">上下交互</button>
+        <button type="button" class="active" aria-pressed="true" data-set-layout="side-by-side">左右並列</button>
+        <button type="button" aria-pressed="false" data-set-layout="interleaved">上下交互</button>
       </div>
       <div class="seg" role="group" aria-label="表示言語">
-        <button type="button" class="active" data-set-lang="both">日英対訳</button>
-        <button type="button" data-set-lang="en">英語のみ</button>
-        <button type="button" data-set-lang="ja">日本語のみ</button>
+        <button type="button" class="active" aria-pressed="true" data-set-lang="both">日英対訳</button>
+        <button type="button" aria-pressed="false" data-set-lang="en">英語のみ</button>
+        <button type="button" aria-pressed="false" data-set-lang="ja">日本語のみ</button>
       </div>
       <div class="seg" role="group" aria-label="図表配置">
-        <button type="button" class="active" data-set-figures="anchored">言及箇所付近</button>
-        <button type="button" data-set-figures="original">元の出現順</button>
+        <button type="button" class="active" aria-pressed="true" data-set-figures="anchored">言及箇所付近</button>
+        <button type="button" aria-pressed="false" data-set-figures="original">元の出現順</button>
       </div>
-      ${hasAnnotations ? '<button type="button" class="toggle-btn active" data-toggle-annotations="true">メモ・ハイライト</button>' : ""}
+      ${hasAnnotations ? '<button type="button" class="toggle-btn active" aria-pressed="true" data-toggle-annotations="true">メモ・ハイライト</button>' : ""}
     </div>
   </header>
 
@@ -906,8 +1011,8 @@ export async function exportPaperToStandaloneHtml(
         <div class="paper-meta">
           ${doc.metadata.page_count} pages · Parser: ${escapeHtml(doc.metadata.parser_backend)} · Translator: ${escapeHtml(doc.metadata.translation_model)} (${doc.metadata.translation_style === "plain" ? "だ・である調" : "です・ます調"})
         </div>
-        <h1>${titleSafe}</h1>
-        ${titleJaSafe ? `<p class="paper-title-ja">${titleJaSafe}</p>` : ""}
+        <h1>${titleEnHtml}</h1>
+        ${titleJaHtml ? `<p class="paper-title-ja">${titleJaHtml}</p>` : ""}
       </header>
       ${abstractHtml}
       ${renderedBlocks.join("\n")}
@@ -928,8 +1033,24 @@ export async function exportPaperToStandaloneHtml(
   <script>
     (function () {
       var assets = ${modalAssetsPayload};
-      var assetMap = {};
+      var assetMap = Object.create(null);
       for (var i = 0; i < assets.length; i++) assetMap[assets[i].id] = assets[i];
+
+      function findSourceImage(id) {
+        var imgs = document.querySelectorAll('img[data-img-source]');
+        for (var j = 0; j < imgs.length; j++) {
+          if (imgs[j].getAttribute('data-img-source') === id) return imgs[j];
+        }
+        return null;
+      }
+
+      // Hydrate secondary original-order figure slots from single-copy anchored Base64 images.
+      var clones = document.querySelectorAll('img[data-img-clone]');
+      for (var k = 0; k < clones.length; k++) {
+        var cloneId = clones[k].getAttribute('data-img-clone');
+        var srcImg = findSourceImage(cloneId);
+        if (srcImg && srcImg.src) clones[k].src = srcImg.src;
+      }
 
       function bindGroup(attr, bodyAttr) {
         var buttons = document.querySelectorAll('[' + attr + ']');
@@ -937,7 +1058,11 @@ export async function exportPaperToStandaloneHtml(
           btn.addEventListener('click', function () {
             var val = btn.getAttribute(attr);
             document.body.setAttribute(bodyAttr, val);
-            buttons.forEach(function (b) { b.classList.toggle('active', b === btn); });
+            buttons.forEach(function (b) {
+              var active = b === btn;
+              b.classList.toggle('active', active);
+              b.setAttribute('aria-pressed', active ? 'true' : 'false');
+            });
           });
         });
       }
@@ -950,6 +1075,7 @@ export async function exportPaperToStandaloneHtml(
         notesBtn.addEventListener('click', function () {
           var hidden = document.body.classList.toggle('hide-annotations');
           notesBtn.classList.toggle('active', !hidden);
+          notesBtn.setAttribute('aria-pressed', hidden ? 'false' : 'true');
         });
       }
 
@@ -957,49 +1083,63 @@ export async function exportPaperToStandaloneHtml(
       var modalTitle = document.getElementById('modal-title');
       var modalBody = document.getElementById('modal-body');
       var modalClose = document.getElementById('modal-close');
+      var lastFocused = null;
+
+      function closeModal() {
+        modal.classList.remove('open');
+        if (lastFocused && lastFocused.focus) lastFocused.focus();
+        lastFocused = null;
+      }
 
       function openAsset(id) {
         var asset = assetMap[id];
         if (!asset) return;
+        lastFocused = document.activeElement;
         modalTitle.textContent = asset.label + ' (p.' + asset.page + ')';
         modalBody.innerHTML = '';
         if (asset.kind === 'figure') {
-          var sourceImg = document.querySelector('img[data-open-asset="' + id + '"]');
+          var sourceImg = findSourceImage(id);
           if (sourceImg && sourceImg.src) {
             var img = document.createElement('img');
             img.src = sourceImg.src;
             img.alt = asset.label;
             modalBody.appendChild(img);
+          } else {
+            var empty = document.createElement('div');
+            empty.className = 'figure-empty';
+            empty.textContent = '画像データなし（' + asset.label + '）';
+            modalBody.appendChild(empty);
           }
         } else if (asset.kind === 'table' && asset.tableHtml) {
           var wrap = document.createElement('div');
           wrap.innerHTML = asset.tableHtml;
           modalBody.appendChild(wrap);
         }
-        var capEn = document.createElement('p');
-        capEn.style.fontFamily = 'var(--font-serif)';
-        capEn.style.fontSize = '0.88rem';
-        capEn.textContent = asset.caption_en;
-        var capJa = document.createElement('p');
-        capJa.style.fontSize = '0.88rem';
-        capJa.textContent = asset.caption_ja;
-        modalBody.appendChild(capEn);
-        modalBody.appendChild(capJa);
+        var capWrap = document.createElement('div');
+        capWrap.className = 'asset-caption';
+        var capEn = document.createElement('div');
+        capEn.className = 'lang-en';
+        capEn.innerHTML = asset.captionEnHtml;
+        var capJa = document.createElement('div');
+        capJa.className = 'lang-ja';
+        capJa.innerHTML = asset.captionJaHtml;
+        capWrap.appendChild(capEn);
+        capWrap.appendChild(capJa);
+        modalBody.appendChild(capWrap);
         modal.classList.add('open');
+        modalClose.focus();
       }
 
       document.addEventListener('click', function (ev) {
         var target = ev.target.closest ? ev.target.closest('[data-open-asset]') : null;
-        if (target) {
-          openAsset(target.getAttribute('data-open-asset'));
-        }
+        if (target) openAsset(target.getAttribute('data-open-asset'));
       });
-      modalClose.addEventListener('click', function () { modal.classList.remove('open'); });
+      modalClose.addEventListener('click', closeModal);
       modal.addEventListener('click', function (ev) {
-        if (ev.target === modal) modal.classList.remove('open');
+        if (ev.target === modal) closeModal();
       });
       document.addEventListener('keydown', function (ev) {
-        if (ev.key === 'Escape') modal.classList.remove('open');
+        if (ev.key === 'Escape' && modal.classList.contains('open')) closeModal();
       });
     })();
   </script>

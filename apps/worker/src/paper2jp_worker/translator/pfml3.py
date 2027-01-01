@@ -8,6 +8,14 @@ PLAMO_TAG = "<|plamo:tag|>"
 PLAMO_BOS = "<|plamo:bos|>"
 STOP_TOKENS = [PLAMO_TAG, PLAMO_BOS]
 
+PFML3_CONTROL_RE = re.compile(r"<\|plamo:[^|>]+\|>")
+ASCII_TERM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9\s\-_./+]*[A-Za-z0-9]$|^[A-Za-z0-9]+$")
+
+
+def sanitize_pfml3_field(value: str) -> str:
+    """Strip PFML3 control tokens from untrusted PDF, glossary, or context inputs."""
+    return PFML3_CONTROL_RE.sub("", value)
+
 
 def filter_relevant_glossary(
     text: str,
@@ -20,13 +28,23 @@ def filter_relevant_glossary(
     text_lower = text.lower()
     matched: list[GlossaryTerm] = []
     for item in glossary:
-        src = item.source.strip()
+        src = sanitize_pfml3_field(item.source).strip()
         if not src:
             continue
-        if src.lower() in text_lower:
-            matched.append(item)
-            if len(matched) >= max_terms:
-                break
+        # Use word boundaries for ASCII terms so short abbreviations (OR/HR/CI/AI)
+        # do not falsely match substrings like "for", "three", "social", or "main".
+        if ASCII_TERM_RE.match(src):
+            pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(src)}(?![A-Za-z0-9])", re.IGNORECASE)
+            if pattern.search(text):
+                matched.append(
+                    GlossaryTerm(source=src, target=sanitize_pfml3_field(item.target).strip())
+                )
+        elif src.lower() in text_lower:
+            matched.append(
+                GlossaryTerm(source=src, target=sanitize_pfml3_field(item.target).strip())
+            )
+        if len(matched) >= max_terms:
+            break
     return matched
 
 
@@ -46,21 +64,23 @@ def build_pfml3_prompt(
     Element order:
     dataset -> [context] -> [previous input/output pairs] -> [glossary] -> input -> output
     """
-    relevant_glossary = filter_relevant_glossary(text, glossary)
+    safe_text = sanitize_pfml3_field(text)
+    safe_context = sanitize_pfml3_field(context).strip() if context else ""
+    relevant_glossary = filter_relevant_glossary(safe_text, glossary)
 
     def assemble(hist_pairs: list[tuple[str, str]]) -> str:
         parts: list[str] = ["<|plamo:tag|>dataset<|plamo:msg|>translation"]
-        if context and context.strip():
-            parts.append(f"<|plamo:tag|>context<|plamo:msg|>{context.strip()}")
+        if safe_context:
+            parts.append(f"<|plamo:tag|>context<|plamo:msg|>{safe_context}")
         for prev_src, prev_tgt in hist_pairs:
             parts.append(
                 f"<|plamo:tag|>input<|plamo:key|>lang<|plamo:val|>{source_lang}"
-                f"<|plamo:msg|>{prev_src}"
+                f"<|plamo:msg|>{sanitize_pfml3_field(prev_src)}"
             )
             form_attr = f"<|plamo:key|>form<|plamo:val|>{style}" if target_lang == "ja" else ""
             parts.append(
                 f"<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{target_lang}"
-                f"{form_attr}<|plamo:msg|>{prev_tgt}"
+                f"{form_attr}<|plamo:msg|>{sanitize_pfml3_field(prev_tgt)}"
             )
         if relevant_glossary:
             g_body = "".join(
@@ -70,7 +90,7 @@ def build_pfml3_prompt(
             parts.append(f"<|plamo:tag|>glossary{g_body}")
 
         parts.append(
-            f"<|plamo:tag|>input<|plamo:key|>lang<|plamo:val|>{source_lang}<|plamo:msg|>{text}"
+            f"<|plamo:tag|>input<|plamo:key|>lang<|plamo:val|>{source_lang}<|plamo:msg|>{safe_text}"
         )
         form_attr = f"<|plamo:key|>form<|plamo:val|>{style}" if target_lang == "ja" else ""
         parts.append(

@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { DocumentAsset } from "@en-paper2jp/schema";
 import { MathText } from "./MathText";
 import { TableBlock } from "./TableBlock";
@@ -17,6 +18,7 @@ export function FigureCard({
   originHint,
   onInspect,
 }: FigureCardProps) {
+  const [imgFailed, setImgFailed] = useState(false);
   const imageUrl = asset.image_path
     ? `/api/papers/${paperId}/assets/${encodeURIComponent(asset.image_path)}`
     : null;
@@ -33,18 +35,27 @@ export function FigureCard({
       </div>
 
       {asset.kind === "figure" ? (
-        imageUrl ? (
+        imageUrl && !imgFailed ? (
           <div className="figure-img-wrap">
-            <img
-              src={imageUrl}
-              alt={asset.label}
-              loading="lazy"
+            <button
+              type="button"
+              className="figure-zoom-btn"
               onClick={() => onInspect(asset)}
-            />
+              aria-label={`${asset.label} を拡大表示`}
+            >
+              <img
+                src={imageUrl}
+                alt={asset.label}
+                loading="lazy"
+                onError={() => setImgFailed(true)}
+              />
+            </button>
           </div>
         ) : (
           <div className="empty-state" style={{ padding: "1.25rem" }}>
-            画像アセットがありません（{asset.label}）
+            {imgFailed
+              ? `画像を読み込めませんでした（${asset.label}）`
+              : `画像アセットがありません（${asset.label}）`}
           </div>
         )
       ) : (

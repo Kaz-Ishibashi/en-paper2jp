@@ -1,0 +1,14 @@
+# GPU override for on-premises NVIDIA servers running both vLLM and Docling on GPU.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml --profile gpu up -d --build
+services:
+  worker:
+    environment:
+      DOCLING_DEVICE: cuda
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

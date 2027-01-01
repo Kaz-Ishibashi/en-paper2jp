@@ -438,8 +438,20 @@
   .reader-toc,
   .block-tools,
   .block-note-editor,
-  .block-retranslate-bar {
+  .block-retranslate-bar,
+  .block-tool-error,
+  .block-note-head .block-tool-btn,
+  .modal-overlay,
+  .progressive-banner {
     display: none !important;
+  }
+  .reader-shell {
+    background: #fff;
+  }
+  body {
+    background: #fff;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
   }
   .reader-body {
     display: block;
@@ -449,12 +461,61 @@
   .asset-card,
   .reader-hero,
   .reader-abstract {
-    break-inside: avoid;
     box-shadow: none;
   }
 }
 
-/* Phase 2: Block highlights, Markdown notes, and partial retranslation controls */
+/* Phase 2 / 2.5: Highlights, notes, progressive banner, and accessible controls */
+.reader-block {
+  scroll-margin-top: 5rem;
+}
+
+.figure-zoom-btn {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  cursor: zoom-in;
+  display: inline-block;
+  max-width: 100%;
+}
+
+.progressive-banner {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.68rem 1rem;
+  margin-bottom: 1rem;
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+
+.pending-ja {
+  color: var(--ink-faint);
+  font-style: italic;
+  font-size: 0.86rem;
+}
+
+.reader-export-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.export-notes-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.74rem;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
 .reader-block[data-highlight="yellow"] {
   background: var(--hl-yellow-bg);
   border-color: var(--hl-yellow-border);
@@ -502,46 +563,64 @@
 .hl-swatches {
   display: inline-flex;
   align-items: center;
-  gap: 0.28rem;
+  gap: 0.15rem;
 }
 
 .hl-dot {
-  width: 16px;
-  height: 16px;
+  width: 24px;
+  height: 24px;
   border-radius: 999px;
-  border: 1px solid rgba(28, 25, 23, 0.22);
+  border: 0;
+  background: transparent;
   cursor: pointer;
   padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+
+.hl-dot::before {
+  content: "";
+  width: 15px;
+  height: 15px;
+  border-radius: 999px;
+  border: 1px solid rgba(28, 25, 23, 0.25);
   background: #fff;
   transition: transform var(--transition-fast), box-shadow var(--transition-fast);
 }
 
-.hl-dot:hover {
-  transform: scale(1.12);
+.hl-dot:hover::before {
+  transform: scale(1.14);
 }
 
-.hl-dot.active {
+.hl-dot.active::before {
   box-shadow: 0 0 0 2px var(--bg-surface), 0 0 0 3.5px var(--accent);
 }
 
-.hl-dot-none {
+.hl-dot-none::before {
   background: linear-gradient(135deg, #fff 45%, #c5c0b6 46%, #c5c0b6 54%, #fff 55%);
 }
 
-.hl-dot-yellow {
+.hl-dot-yellow::before {
   background: #f5df8c;
 }
 
-.hl-dot-teal {
+.hl-dot-teal::before {
   background: #9ad0cc;
 }
 
-.hl-dot-rose {
+.hl-dot-rose::before {
   background: #e8b3b3;
 }
 
-.hl-dot-blue {
+.hl-dot-blue::before {
   background: #a9c8ec;
+}
+
+.hl-dot:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .block-tool-btn {
@@ -551,7 +630,7 @@
   border-radius: 5px;
   font-size: 0.74rem;
   font-weight: 500;
-  padding: 0.16rem 0.5rem;
+  padding: 0.18rem 0.52rem;
   cursor: pointer;
   transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
 }
