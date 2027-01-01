@@ -1,0 +1,8 @@
+services:
+  worker:
+    build:
+      context: apps/worker
+      dockerfile: Dockerfile.dev
+    environment:
+      PARSER_BACKEND: lightweight
+      TRANSLATOR_BACKEND: mock
