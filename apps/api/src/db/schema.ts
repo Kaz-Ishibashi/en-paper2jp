@@ -160,6 +160,9 @@ export const translationJobs = pgTable(
       .notNull()
       .default([]),
     translationStyle: text("translation_style").notNull().default("plain"),
+    jobType: text("job_type").notNull().default("full"),
+    targetBlockId: text("target_block_id"),
+    customContext: text("custom_context"),
     attempts: integer("attempts").notNull().default(0),
     errorMessage: text("error_message"),
     lockedAt: timestamp("locked_at", { withTimezone: true }),
@@ -170,5 +173,31 @@ export const translationJobs = pgTable(
   (table) => [
     index("idx_translation_jobs_queue").on(table.status, table.createdAt),
     index("idx_translation_jobs_paper_id").on(table.paperId, table.createdAt),
+  ],
+);
+
+export const blockAnnotations = pgTable(
+  "block_annotations",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    paperId: uuid("paper_id")
+      .notNull()
+      .references(() => papers.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    blockId: text("block_id").notNull(),
+    color: text("color").notNull().default("none"),
+    noteMd: text("note_md").notNull().default(""),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("uq_block_annotations_paper_user_block").on(
+      table.paperId,
+      table.userId,
+      table.blockId,
+    ),
+    index("idx_block_annotations_paper_user").on(table.paperId, table.userId),
   ],
 );

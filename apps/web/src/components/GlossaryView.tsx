@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { GlossaryDomain } from "@en-paper2jp/schema";
+import type { GlossaryDomain, Visibility } from "@en-paper2jp/schema";
 import { api, readApiError } from "../api/client";
 
 const DOMAIN_LABEL: Record<GlossaryDomain, string> = {
@@ -68,6 +68,22 @@ export function GlossaryView() {
     onSuccess: (created) => {
       setSelectedId(created.id);
       setError(null);
+      void queryClient.invalidateQueries({ queryKey: ["glossaries"] });
+    },
+    onError: (err) => setError((err as Error).message),
+  });
+
+  const toggleVisibilityMutation = useMutation({
+    mutationFn: async (input: { id: string; visibility: Visibility }) => {
+      const res = await api.api.glossaries[":id"].$patch({
+        param: { id: input.id },
+        json: { visibility: input.visibility },
+      });
+      if (!res.ok) throw new Error(await readApiError(res, "公開範囲の更新に失敗しました"));
+    },
+    onSuccess: () => {
+      setError(null);
+      void queryClient.invalidateQueries({ queryKey: ["glossary", activeId] });
       void queryClient.invalidateQueries({ queryKey: ["glossaries"] });
     },
     onError: (err) => setError((err as Error).message),
@@ -219,6 +235,7 @@ export function GlossaryView() {
                   <strong>{g.name}</strong>
                   <span>
                     {DOMAIN_LABEL[g.domain]} · {g.entryCount} 語
+                    {g.visibility === "lab" ? ` · 共有(${g.ownerName})` : ""}
                   </span>
                 </button>
               ))}
@@ -234,67 +251,99 @@ export function GlossaryView() {
             </div>
           ) : (
             <>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "1rem" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "1rem", flexWrap: "wrap" }}>
                 <div>
-                  <h2 style={{ margin: 0, fontSize: "1.2rem" }}>{activeDetail.name}</h2>
+                  <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+                    <h2 style={{ margin: 0, fontSize: "1.2rem" }}>{activeDetail.name}</h2>
+                    {activeDetail.visibility === "lab" && (
+                      <span className="visibility-badge lab">
+                        研究室共有 · {activeDetail.ownerName}
+                      </span>
+                    )}
+                  </div>
                   <p className="page-subtitle" style={{ marginTop: "0.25rem" }}>
                     {DOMAIN_LABEL[activeDetail.domain]} · {activeDetail.entryCount} 語登録
                     {activeDetail.description ? ` — ${activeDetail.description}` : ""}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-danger btn-sm"
-                  onClick={() => {
-                    if (window.confirm(`「${activeDetail.name}」を削除しますか？`)) {
-                      deleteGlossaryMutation.mutate(activeDetail.id);
-                    }
-                  }}
-                >
-                  用語集を削除
-                </button>
+                {activeDetail.isOwner && (
+                  <div style={{ display: "flex", gap: "0.45rem", flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={toggleVisibilityMutation.isPending}
+                      onClick={() =>
+                        toggleVisibilityMutation.mutate({
+                          id: activeDetail.id,
+                          visibility: activeDetail.visibility === "lab" ? "private" : "lab",
+                        })
+                      }
+                    >
+                      {activeDetail.visibility === "lab" ? "非公開にする" : "研究室に共有"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() => {
+                        if (window.confirm(`「${activeDetail.name}」を削除しますか？`)) {
+                          deleteGlossaryMutation.mutate(activeDetail.id);
+                        }
+                      }}
+                    >
+                      用語集を削除
+                    </button>
+                  </div>
+                )}
               </div>
 
-              <form className="entry-form" onSubmit={handleAddEntry}>
-                <input
-                  className="input"
-                  placeholder="英語の原語（例: ablation study）"
-                  value={sourceTerm}
-                  onChange={(e) => setSourceTerm(e.target.value)}
-                  required
-                />
-                <input
-                  className="input"
-                  placeholder="日本語の訳語（例: アブレーション実験）"
-                  value={targetTerm}
-                  onChange={(e) => setTargetTerm(e.target.value)}
-                  required
-                />
-                <input
-                  className="input"
-                  placeholder="メモ（任意）"
-                  value={note}
-                  onChange={(e) => setNote(e.target.value)}
-                />
-                <button
-                  type="submit"
-                  className="btn btn-primary btn-sm"
-                  disabled={addEntryMutation.isPending}
-                >
-                  追加
-                </button>
-              </form>
+              {activeDetail.isOwner ? (
+                <form className="entry-form" onSubmit={handleAddEntry}>
+                  <input
+                    className="input"
+                    placeholder="英語の原語（例: ablation study）"
+                    value={sourceTerm}
+                    onChange={(e) => setSourceTerm(e.target.value)}
+                    required
+                  />
+                  <input
+                    className="input"
+                    placeholder="日本語の訳語（例: アブレーション実験）"
+                    value={targetTerm}
+                    onChange={(e) => setTargetTerm(e.target.value)}
+                    required
+                  />
+                  <input
+                    className="input"
+                    placeholder="メモ（任意）"
+                    value={note}
+                    onChange={(e) => setNote(e.target.value)}
+                  />
+                  <button
+                    type="submit"
+                    className="btn btn-primary btn-sm"
+                    disabled={addEntryMutation.isPending}
+                  >
+                    追加
+                  </button>
+                </form>
+              ) : (
+                <div className="readonly-notice">
+                  研究室共有（閲覧・翻訳適用のみ）— 作成者: {activeDetail.ownerName}
+                </div>
+              )}
 
               {activeDetail.entries.length === 0 ? (
-                <p className="page-subtitle">まだ用語が登録されていません。</p>
+                <p className="page-subtitle" style={{ marginTop: "1rem" }}>
+                  まだ用語が登録されていません。
+                </p>
               ) : (
-                <table className="entry-table">
+                <table className="entry-table" style={{ marginTop: activeDetail.isOwner ? 0 : "1rem" }}>
                   <thead>
                     <tr>
                       <th>原語（EN）</th>
                       <th>指定訳語（JA）</th>
                       <th>メモ</th>
-                      <th style={{ width: "80px" }}></th>
+                      {activeDetail.isOwner && <th style={{ width: "80px" }}></th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -303,15 +352,17 @@ export function GlossaryView() {
                         <td style={{ fontFamily: "var(--font-serif)" }}>{entry.sourceTerm}</td>
                         <td>{entry.targetTerm}</td>
                         <td style={{ color: "var(--ink-muted)" }}>{entry.note || "—"}</td>
-                        <td style={{ textAlign: "right" }}>
-                          <button
-                            type="button"
-                            className="btn btn-ghost btn-sm"
-                            onClick={() => deleteEntryMutation.mutate(entry.id)}
-                          >
-                            削除
-                          </button>
-                        </td>
+                        {activeDetail.isOwner && (
+                          <td style={{ textAlign: "right" }}>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => deleteEntryMutation.mutate(entry.id)}
+                            >
+                              削除
+                            </button>
+                          </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>

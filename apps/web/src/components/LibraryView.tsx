@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { PaperSummary } from "@en-paper2jp/schema";
+import type { PaperSummary, Visibility } from "@en-paper2jp/schema";
 import { api, readApiError } from "../api/client";
 import { UploadModal } from "./UploadModal";
 
@@ -16,18 +16,22 @@ const STATUS_LABEL: Record<PaperSummary["status"], string> = {
   failed: "失敗",
 };
 
+type ScopeTab = "mine" | "lab" | "all";
+
 export function LibraryView({ onOpenPaper }: LibraryViewProps) {
   const queryClient = useQueryClient();
+  const [scope, setScope] = useState<ScopeTab>("mine");
   const [search, setSearch] = useState("");
   const [selectedTag, setSelectedTag] = useState("");
   const [favoriteOnly, setFavoriteOnly] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
 
   const papersQuery = useQuery({
-    queryKey: ["papers", search, selectedTag, favoriteOnly],
+    queryKey: ["papers", scope, search, selectedTag, favoriteOnly],
     queryFn: async () => {
       const res = await api.api.papers.$get({
         query: {
+          scope,
           q: search.trim() || undefined,
           tag: selectedTag || undefined,
           favorite: favoriteOnly ? "true" : undefined,
@@ -67,6 +71,20 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
     },
   });
 
+  const toggleVisibilityMutation = useMutation({
+    mutationFn: async (input: { paperId: string; visibility: Visibility }) => {
+      const res = await api.api.papers[":id"].$patch({
+        param: { id: input.paperId },
+        json: { visibility: input.visibility },
+      });
+      if (!res.ok) throw new Error(await readApiError(res, "公開範囲の更新に失敗しました"));
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["papers"] });
+      void queryClient.invalidateQueries({ queryKey: ["paper-meta"] });
+    },
+  });
+
   const deleteMutation = useMutation({
     mutationFn: async (paperId: string) => {
       const res = await api.api.papers[":id"].$delete({
@@ -103,6 +121,36 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
           onClick={() => setUploadOpen(true)}
         >
           ＋ PDFをアップロード
+        </button>
+      </div>
+
+      <div className="scope-tabs" role="tablist" aria-label="表示範囲">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={scope === "mine"}
+          className={scope === "mine" ? "active" : ""}
+          onClick={() => setScope("mine")}
+        >
+          自分の論文
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={scope === "lab"}
+          className={scope === "lab" ? "active" : ""}
+          onClick={() => setScope("lab")}
+        >
+          研究室共有
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={scope === "all"}
+          className={scope === "all" ? "active" : ""}
+          onClick={() => setScope("all")}
+        >
+          すべて
         </button>
       </div>
 
@@ -157,17 +205,23 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
         <div className="empty-state">読み込み中...</div>
       ) : papers.length === 0 ? (
         <div className="empty-state">
-          <h3>論文がまだありません</h3>
+          <h3>
+            {scope === "lab" ? "研究室共有の論文はまだありません" : "論文がまだありません"}
+          </h3>
           <p>
-            英語の論文PDFをアップロードして、言及箇所に図表を自動配置した日英対訳ビューを試してみましょう。
+            {scope === "lab"
+              ? "他のメンバーが論文を「研究室共有」に設定するとここに表示されます。"
+              : "英語の論文PDFをアップロードして、言及箇所に図表を自動配置した日英対訳ビューを試してみましょう。"}
           </p>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => setUploadOpen(true)}
-          >
-            最初のPDFをアップロード
-          </button>
+          {scope !== "lab" && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setUploadOpen(true)}
+            >
+              最初のPDFをアップロード
+            </button>
+          )}
         </div>
       ) : (
         <div className="paper-list">
@@ -193,6 +247,11 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
                       <span className={`status-badge status-${paper.status}`}>
                         {STATUS_LABEL[paper.status]}
                       </span>
+                      {(paper.visibility === "lab" || !paper.isOwner) && (
+                        <span className="visibility-badge lab">
+                          研究室共有 · {paper.ownerName}
+                        </span>
+                      )}
                       <span>{paper.originalFilename}</span>
                       {paper.pageCount > 0 && <span>{paper.pageCount}p</span>}
                       <span>
@@ -201,14 +260,16 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
                       {paper.glossaryName && <span>用語集: {paper.glossaryName}</span>}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className={`fav-btn ${paper.isFavorite ? "active" : ""}`}
-                    aria-label={paper.isFavorite ? "お気に入り解除" : "お気に入り登録"}
-                    onClick={() => toggleFavoriteMutation.mutate(paper)}
-                  >
-                    {paper.isFavorite ? "★" : "☆"}
-                  </button>
+                  {paper.isOwner && (
+                    <button
+                      type="button"
+                      className={`fav-btn ${paper.isFavorite ? "active" : ""}`}
+                      aria-label={paper.isFavorite ? "お気に入り解除" : "お気に入り登録"}
+                      onClick={() => toggleFavoriteMutation.mutate(paper)}
+                    >
+                      {paper.isFavorite ? "★" : "☆"}
+                    </button>
+                  )}
                 </div>
 
                 {paper.tags.length > 0 && (
@@ -260,18 +321,35 @@ export function LibraryView({ onOpenPaper }: LibraryViewProps) {
                       </a>
                     </>
                   )}
-                  <button
-                    type="button"
-                    className="btn btn-danger btn-sm"
-                    style={{ marginLeft: "auto" }}
-                    onClick={() => {
-                      if (window.confirm(`「${paper.title}」を削除しますか？`)) {
-                        deleteMutation.mutate(paper.id);
-                      }
-                    }}
-                  >
-                    削除
-                  </button>
+                  {paper.isOwner && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={toggleVisibilityMutation.isPending}
+                        onClick={() =>
+                          toggleVisibilityMutation.mutate({
+                            paperId: paper.id,
+                            visibility: paper.visibility === "lab" ? "private" : "lab",
+                          })
+                        }
+                      >
+                        {paper.visibility === "lab" ? "非公開にする" : "研究室に共有"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        style={{ marginLeft: "auto" }}
+                        onClick={() => {
+                          if (window.confirm(`「${paper.title}」を削除しますか？`)) {
+                            deleteMutation.mutate(paper.id);
+                          }
+                        }}
+                      >
+                        削除
+                      </button>
+                    </>
+                  )}
                 </div>
               </article>
             );

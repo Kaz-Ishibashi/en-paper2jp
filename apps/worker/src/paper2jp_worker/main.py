@@ -4,6 +4,7 @@ import argparse
 import json
 import logging
 import signal
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,14 @@ from paper2jp_worker.db import (
     recover_stuck_jobs,
     update_job_progress,
 )
-from paper2jp_worker.pipeline.runner import build_parser, build_translator, run_paper_pipeline
+from paper2jp_worker.models import DocumentIR
+from paper2jp_worker.pipeline.runner import (
+    build_parser,
+    build_translator,
+    retranslate_single_block,
+    run_paper_pipeline,
+    translate_document_ir,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -45,6 +53,22 @@ def _resolve_safe(root: Path, key: str) -> Path:
     return target
 
 
+def _write_ir_atomic(ir_path: Path, doc_ir: DocumentIR) -> None:
+    ir_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(doc_ir.model_dump(mode="json"), ensure_ascii=False, indent=2)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=ir_path.parent,
+        prefix=".ir-",
+        suffix=".tmp",
+        delete=False,
+    ) as tmp:
+        tmp.write(payload)
+        tmp_path = Path(tmp.name)
+    tmp_path.replace(ir_path)
+
+
 def process_job(
     conn: psycopg.Connection[Any],
     job: ClaimedJob,
@@ -52,35 +76,94 @@ def process_job(
     parser: Any,
     translator: Any,
 ) -> None:
-    logger.info("Processing job=%s paper=%s", job.job_id, job.paper_id)
+    logger.info(
+        "Processing job=%s type=%s paper=%s target_block=%s",
+        job.job_id,
+        job.job_type,
+        job.paper_id,
+        job.target_block_id,
+    )
     pdf_path = _resolve_safe(settings.storage_dir, job.pdf_storage_key)
     asset_dir = _resolve_safe(settings.storage_dir, f"papers/{job.paper_id}/assets")
-    ir_key = f"papers/{job.paper_id}/document.ir.json"
+    ir_key = job.ir_storage_key or f"papers/{job.paper_id}/document.ir.json"
     ir_path = _resolve_safe(settings.storage_dir, ir_key)
 
     def on_progress(status: str, current: int, total: int, message: str) -> None:
-        update_job_progress(conn, job.job_id, job.paper_id, status, current, total, message)
+        update_job_progress(
+            conn,
+            job.job_id,
+            job.paper_id,
+            status,
+            current,
+            total,
+            message,
+            job_type=job.job_type,
+        )
 
     try:
-        doc_ir = run_paper_pipeline(
-            paper_id=job.paper_id,
-            pdf_path=pdf_path,
-            asset_output_dir=asset_dir,
-            parser=parser,
-            translator=translator,
-            translation_style=job.translation_style,
-            glossary=job.glossary,
-            history_window_size=settings.history_window_size,
-            translation_concurrency=settings.translation_concurrency,
-            max_chunk_words=settings.max_chunk_words,
-            max_chunk_sentences=settings.max_chunk_sentences,
-            progress_cb=on_progress,
-        )
-        ir_path.parent.mkdir(parents=True, exist_ok=True)
-        ir_path.write_text(
-            json.dumps(doc_ir.model_dump(mode="json"), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        if job.job_type == "block" and job.target_block_id:
+            if not ir_path.exists():
+                raise FileNotFoundError(
+                    f"Existing Document IR not found for block retranslation: {ir_key}"
+                )
+            existing_ir = DocumentIR.model_validate_json(ir_path.read_text(encoding="utf-8"))
+            doc_ir = retranslate_single_block(
+                doc_ir=existing_ir,
+                target_block_id=job.target_block_id,
+                translator=translator,
+                translation_style=job.translation_style,
+                glossary=job.glossary,
+                custom_context=job.custom_context,
+                history_window_size=settings.history_window_size,
+                progress_cb=on_progress,
+            )
+            _write_ir_atomic(ir_path, doc_ir)
+            mark_job_completed(
+                conn,
+                job.job_id,
+                job.paper_id,
+                ir_key,
+                doc_ir.metadata.page_count,
+                title=None,
+                job_type="block",
+            )
+            logger.info(
+                "Completed block retranslation job=%s paper=%s block=%s",
+                job.job_id,
+                job.paper_id,
+                job.target_block_id,
+            )
+            return
+
+        if ir_path.exists():
+            # Reuse parsed IR so full retranslation skips Docling and preserves all block_ids.
+            existing_ir = DocumentIR.model_validate_json(ir_path.read_text(encoding="utf-8"))
+            doc_ir = translate_document_ir(
+                doc_ir=existing_ir,
+                translator=translator,
+                translation_style=job.translation_style,
+                glossary=job.glossary,
+                history_window_size=settings.history_window_size,
+                translation_concurrency=settings.translation_concurrency,
+                progress_cb=on_progress,
+            )
+        else:
+            doc_ir = run_paper_pipeline(
+                paper_id=job.paper_id,
+                pdf_path=pdf_path,
+                asset_output_dir=asset_dir,
+                parser=parser,
+                translator=translator,
+                translation_style=job.translation_style,
+                glossary=job.glossary,
+                history_window_size=settings.history_window_size,
+                translation_concurrency=settings.translation_concurrency,
+                max_chunk_words=settings.max_chunk_words,
+                max_chunk_sentences=settings.max_chunk_sentences,
+                progress_cb=on_progress,
+            )
+
+        _write_ir_atomic(ir_path, doc_ir)
         mark_job_completed(
             conn,
             job.job_id,
@@ -88,11 +171,12 @@ def process_job(
             ir_key,
             doc_ir.metadata.page_count,
             title=None,
+            job_type="full",
         )
         logger.info("Completed job=%s paper=%s", job.job_id, job.paper_id)
     except Exception as exc:
         logger.exception("Failed job=%s paper=%s", job.job_id, job.paper_id)
-        mark_job_failed(conn, job.job_id, job.paper_id, str(exc))
+        mark_job_failed(conn, job.job_id, job.paper_id, str(exc), job_type=job.job_type)
 
 
 def main() -> None:

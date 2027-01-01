@@ -199,6 +199,67 @@ describe("exportPaperToStandaloneHtml", () => {
       expect(html).toContain('id="b_front"');
       expect(html).toContain("著者・所属・書誌情報（原文）");
       expect(html).toContain("Jane Doe\nUniversity Hospital");
+      expect(html).not.toContain('data-toggle-annotations="true"');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("embeds highlight colors, XSS-safe Markdown notes, and annotation toggle", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "paper2jp-notes-"));
+    try {
+      const storage = new LocalVolumeStorage(tmpDir);
+      const doc: DocumentIR = {
+        schema_version: "1.0",
+        paper_id: "p_notes",
+        metadata: {
+          title_en: "Annotated Paper",
+          title_ja: "注釈付き論文",
+          abstract_en: "",
+          abstract_ja: "",
+          page_count: 1,
+          parser_backend: "lightweight",
+          translator_backend: "mock",
+          translation_model: "mock-plamo-3",
+          translation_style: "plain",
+        },
+        sections: [],
+        blocks: [
+          {
+            id: "b_1",
+            order: 0,
+            kind: "paragraph",
+            level: null,
+            section_id: null,
+            page: 1,
+            source_en: "Key finding.",
+            target_ja: "主要な発見である。",
+            latex: null,
+            skip_translation: false,
+            mentions: [],
+          },
+        ],
+        assets: [],
+      };
+      const html = await exportPaperToStandaloneHtml(doc, storage, [
+        {
+          id: "00000000-0000-0000-0000-000000000001",
+          paperId: "p_notes",
+          userId: "00000000-0000-0000-0000-000000000002",
+          blockId: "b_1",
+          color: "yellow",
+          noteMd: "**重要**な点\n- `AUC = 0.92`\n- <script>alert(1)</script>",
+          createdAt: "2026-12-29T00:00:00.000Z",
+          updatedAt: "2026-12-29T00:00:00.000Z",
+        },
+      ]);
+      expect(html).toContain('data-highlight="yellow"');
+      expect(html).toContain("block-note-card");
+      expect(html).toContain("<strong>重要</strong>な点");
+      expect(html).toContain("<li><code>AUC = 0.92</code></li>");
+      expect(html).not.toContain("<script>alert(1)</script>");
+      expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+      expect(html).toContain('data-toggle-annotations="true"');
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

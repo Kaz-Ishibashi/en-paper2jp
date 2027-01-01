@@ -1,6 +1,12 @@
-import { Fragment, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import type { DocumentAsset, DocumentBlock } from "@en-paper2jp/schema";
+import { Fragment, useEffect, useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type {
+  BlockAnnotation,
+  DocumentAsset,
+  DocumentBlock,
+  HighlightColor,
+  TranslationStyle,
+} from "@en-paper2jp/schema";
 import { api, readApiError } from "../api/client";
 import {
   buildAssetPlacementMap,
@@ -9,18 +15,48 @@ import {
 import { FigureCard } from "./FigureCard";
 import { FigureModal } from "./FigureModal";
 import { FormulaBlock, MathText } from "./MathText";
+import { NoteMarkdown } from "./NoteMarkdown";
+import { RetranslateModal } from "./RetranslateModal";
 
 interface ReaderViewProps {
   paperId: string;
   onBack: () => void;
 }
 
+const HL_COLORS: Array<{ value: HighlightColor; label: string }> = [
+  { value: "none", label: "ハイライト解除" },
+  { value: "yellow", label: "黄" },
+  { value: "teal", label: "青緑" },
+  { value: "rose", label: "桃" },
+  { value: "blue", label: "青" },
+];
+
 export function ReaderView({ paperId, onBack }: ReaderViewProps) {
+  const queryClient = useQueryClient();
   const [layout, setLayout] = useState<"side-by-side" | "interleaved">("side-by-side");
   const [langMode, setLangMode] = useState<"both" | "en" | "ja">("both");
   const [figureMode, setFigureMode] = useState<FigurePlacementMode>("anchored");
   const [showToc, setShowToc] = useState(true);
+  const [showAnnotations, setShowAnnotations] = useState(true);
   const [modalAsset, setModalAsset] = useState<DocumentAsset | null>(null);
+  const [retranslateOpen, setRetranslateOpen] = useState(false);
+  const [retranslateError, setRetranslateError] = useState<string | null>(null);
+
+  const [editingNoteBlockId, setEditingNoteBlockId] = useState<string | null>(null);
+  const [noteDraft, setNoteDraft] = useState("");
+  const [retransBlockId, setRetransBlockId] = useState<string | null>(null);
+  const [retransContext, setRetransContext] = useState("");
+  const [blockJobs, setBlockJobs] = useState<Record<string, { jobId: string; message: string }>>({});
+  const [blockErrors, setBlockErrors] = useState<Record<string, string>>({});
+
+  const paperMetaQuery = useQuery({
+    queryKey: ["paper-meta", paperId],
+    queryFn: async () => {
+      const res = await api.api.papers[":id"].$get({ param: { id: paperId } });
+      if (!res.ok) throw new Error(await readApiError(res, "論文情報の取得に失敗しました"));
+      return (await res.json()).paper;
+    },
+  });
 
   const docQuery = useQuery({
     queryKey: ["paper-document", paperId],
@@ -33,7 +69,154 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
     },
   });
 
+  const annotationsQuery = useQuery({
+    queryKey: ["paper-annotations", paperId],
+    queryFn: async () => {
+      const res = await api.api.papers[":id"].annotations.$get({
+        param: { id: paperId },
+      });
+      if (!res.ok) throw new Error(await readApiError(res, "注釈の取得に失敗しました"));
+      return (await res.json()).annotations;
+    },
+  });
+
+  const glossariesQuery = useQuery({
+    queryKey: ["glossaries"],
+    queryFn: async () => {
+      const res = await api.api.glossaries.$get();
+      if (!res.ok) throw new Error(await readApiError(res, "用語集の取得に失敗しました"));
+      return (await res.json()).glossaries;
+    },
+  });
+
+  const saveAnnotationMutation = useMutation({
+    mutationFn: async (input: { blockId: string; color: HighlightColor; noteMd: string }) => {
+      const res = await api.api.papers[":id"].annotations[":blockId"].$put({
+        param: { id: paperId, blockId: input.blockId },
+        json: { color: input.color, noteMd: input.noteMd },
+      });
+      if (!res.ok) throw new Error(await readApiError(res, "メモ・ハイライトの保存に失敗しました"));
+      return { blockId: input.blockId, data: await res.json() };
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["paper-annotations", paperId] });
+    },
+    onError: (err, vars) => {
+      setBlockErrors((prev) => ({
+        ...prev,
+        [vars.blockId]: err instanceof Error ? err.message : "保存に失敗しました",
+      }));
+    },
+  });
+
+  const retranslatePaperMutation = useMutation({
+    mutationFn: async (input: { translationStyle: TranslationStyle; glossaryId: string | null }) => {
+      const res = await api.api.papers[":id"].retranslate.$post({
+        param: { id: paperId },
+        json: input,
+      });
+      if (!res.ok) throw new Error(await readApiError(res, "再翻訳の開始に失敗しました"));
+      return res.json();
+    },
+    onSuccess: () => {
+      setRetranslateOpen(false);
+      setRetranslateError(null);
+      void queryClient.invalidateQueries({ queryKey: ["papers"] });
+      onBack();
+    },
+    onError: (err) => {
+      setRetranslateError(err instanceof Error ? err.message : "再翻訳の開始に失敗しました");
+    },
+  });
+
+  const retranslateBlockMutation = useMutation({
+    mutationFn: async (input: { blockId: string; customContext: string }) => {
+      const res = await api.api.papers[":id"].blocks[":blockId"].retranslate.$post({
+        param: { id: paperId, blockId: input.blockId },
+        json: input.customContext.trim()
+          ? { customContext: input.customContext.trim() }
+          : {},
+      });
+      if (!res.ok) throw new Error(await readApiError(res, "段落の再翻訳開始に失敗しました"));
+      return { blockId: input.blockId, data: await res.json() };
+    },
+    onSuccess: ({ blockId, data }) => {
+      setRetransBlockId(null);
+      setRetransContext("");
+      setBlockErrors((prev) => {
+        const next = { ...prev };
+        delete next[blockId];
+        return next;
+      });
+      setBlockJobs((prev) => ({
+        ...prev,
+        [blockId]: { jobId: data.jobId, message: data.job.stageMessage },
+      }));
+    },
+    onError: (err, vars) => {
+      setBlockErrors((prev) => ({
+        ...prev,
+        [vars.blockId]: err instanceof Error ? err.message : "再翻訳の開始に失敗しました",
+      }));
+    },
+  });
+
+  // Poll active single-block retranslation jobs every 1 second.
+  useEffect(() => {
+    const entries = Object.entries(blockJobs);
+    if (entries.length === 0) return;
+
+    const timer = window.setInterval(() => {
+      for (const [blockId, info] of entries) {
+        void (async () => {
+          try {
+            const res = await api.api.jobs[":id"].$get({ param: { id: info.jobId } });
+            if (!res.ok) return;
+            const { job } = await res.json();
+            if (job.status === "ready") {
+              setBlockJobs((prev) => {
+                const next = { ...prev };
+                delete next[blockId];
+                return next;
+              });
+              void queryClient.invalidateQueries({ queryKey: ["paper-document", paperId] });
+            } else if (job.status === "failed") {
+              setBlockJobs((prev) => {
+                const next = { ...prev };
+                delete next[blockId];
+                return next;
+              });
+              setBlockErrors((prev) => ({
+                ...prev,
+                [blockId]: job.errorMessage ?? "段落の再翻訳に失敗しました",
+              }));
+            } else {
+              setBlockJobs((prev) => ({
+                ...prev,
+                [blockId]: { jobId: info.jobId, message: job.stageMessage },
+              }));
+            }
+          } catch {
+            // Keep polling on transient network errors
+          }
+        })();
+      }
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, [blockJobs, paperId, queryClient]);
+
   const doc = docQuery.data;
+  const paperMeta = paperMetaQuery.data;
+  const isOwner = paperMeta?.isOwner ?? false;
+
+  const annotationMap = useMemo(() => {
+    const map = new Map<string, BlockAnnotation>();
+    for (const ann of annotationsQuery.data ?? []) {
+      map.set(ann.blockId, ann);
+    }
+    return map;
+  }, [annotationsQuery.data]);
 
   const assetMap = useMemo(() => {
     const map = new Map<string, DocumentAsset>();
@@ -51,6 +234,183 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
   function openAssetById(assetId: string) {
     const found = assetMap.get(assetId);
     if (found) setModalAsset(found);
+  }
+
+  function handleColorPick(blockId: string, color: HighlightColor) {
+    const existing = annotationMap.get(blockId);
+    const nextColor = existing?.color === color ? "none" : color;
+    setBlockErrors((prev) => {
+      const next = { ...prev };
+      delete next[blockId];
+      return next;
+    });
+    saveAnnotationMutation.mutate({
+      blockId,
+      color: nextColor,
+      noteMd: existing?.noteMd ?? "",
+    });
+  }
+
+  function openNoteEditor(blockId: string) {
+    const existing = annotationMap.get(blockId);
+    setEditingNoteBlockId(blockId);
+    setNoteDraft(existing?.noteMd ?? "");
+    setRetransBlockId(null);
+  }
+
+  function saveNote(blockId: string) {
+    const existing = annotationMap.get(blockId);
+    saveAnnotationMutation.mutate(
+      {
+        blockId,
+        color: existing?.color ?? "none",
+        noteMd: noteDraft,
+      },
+      {
+        onSuccess: () => {
+          setEditingNoteBlockId(null);
+        },
+      },
+    );
+  }
+
+  function renderBlockToolsAndNote(block: DocumentBlock) {
+    const ann = annotationMap.get(block.id);
+    const activeJob = blockJobs[block.id];
+    const blockError = blockErrors[block.id];
+    const isEditingNote = editingNoteBlockId === block.id;
+    const isRetransOpen = retransBlockId === block.id;
+    const canRetranslate = isOwner && !block.skip_translation;
+
+    return (
+      <>
+        {showAnnotations && ann && ann.noteMd.trim() && !isEditingNote && (
+          <aside className="block-note-card">
+            <div className="block-note-head">
+              <span className="block-note-label">研究メモ</span>
+              <button
+                type="button"
+                className="block-tool-btn"
+                onClick={() => openNoteEditor(block.id)}
+              >
+                編集
+              </button>
+            </div>
+            <NoteMarkdown markdown={ann.noteMd} />
+          </aside>
+        )}
+
+        <div className="block-tools">
+          <div className="hl-swatches" role="group" aria-label="ハイライト色">
+            {HL_COLORS.map((c) => {
+              const isActive = (ann?.color ?? "none") === c.value && c.value !== "none";
+              return (
+                <button
+                  key={c.value}
+                  type="button"
+                  className={`hl-dot hl-dot-${c.value} ${isActive ? "active" : ""}`}
+                  title={c.label}
+                  aria-label={`ハイライト: ${c.label}`}
+                  onClick={() => handleColorPick(block.id, c.value)}
+                />
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            className="block-tool-btn"
+            onClick={() => openNoteEditor(block.id)}
+          >
+            {ann?.noteMd.trim() ? "メモ編集" : "メモ"}
+          </button>
+
+          {canRetranslate && (
+            <button
+              type="button"
+              className="block-tool-btn"
+              disabled={Boolean(activeJob)}
+              onClick={() => {
+                setRetransBlockId(isRetransOpen ? null : block.id);
+                setEditingNoteBlockId(null);
+                setRetransContext("");
+              }}
+            >
+              この段落を再翻訳
+            </button>
+          )}
+
+          {activeJob && (
+            <span className="block-tool-status">{activeJob.message || "再翻訳中..."}</span>
+          )}
+        </div>
+
+        {blockError && <div className="block-tool-error">{blockError}</div>}
+
+        {isEditingNote && (
+          <div className="block-note-editor">
+            <textarea
+              className="textarea"
+              rows={3}
+              placeholder="Markdownメモを入力（例: - 重要ポイント / **強調** / `用語`）"
+              value={noteDraft}
+              onChange={(e) => setNoteDraft(e.target.value)}
+            />
+            <div className="block-editor-actions">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setEditingNoteBlockId(null)}
+              >
+                キャンセル
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={saveAnnotationMutation.isPending}
+                onClick={() => saveNote(block.id)}
+              >
+                {saveAnnotationMutation.isPending ? "保存中..." : "メモを保存"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {isRetransOpen && (
+          <div className="block-retranslate-bar">
+            <input
+              className="input"
+              type="text"
+              placeholder="追加指示・コンテキスト（任意、例: 臨床統計の表現で訳す）"
+              value={retransContext}
+              onChange={(e) => setRetransContext(e.target.value)}
+            />
+            <div className="block-editor-actions">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setRetransBlockId(null)}
+              >
+                キャンセル
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={retranslateBlockMutation.isPending}
+                onClick={() =>
+                  retranslateBlockMutation.mutate({
+                    blockId: block.id,
+                    customContext: retransContext,
+                  })
+                }
+              >
+                {retranslateBlockMutation.isPending ? "送信中..." : "再翻訳を実行"}
+              </button>
+            </div>
+          </div>
+        )}
+      </>
+    );
   }
 
   function renderBlock(block: DocumentBlock) {
@@ -78,10 +438,22 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
       );
     }
 
+    const ann = annotationMap.get(block.id);
+    const hlAttr =
+      showAnnotations && ann && ann.color !== "none" ? ann.color : undefined;
+    const pinned =
+      editingNoteBlockId === block.id ||
+      retransBlockId === block.id ||
+      Boolean(blockJobs[block.id]);
+
     if (block.kind === "heading") {
       const HeadingTag = block.level && block.level >= 2 ? "h3" : "h2";
       return (
-        <section className="reader-block reader-block-heading" id={block.id}>
+        <section
+          className={`reader-block reader-block-heading ${pinned ? "tools-pinned" : ""}`}
+          id={block.id}
+          data-highlight={hlAttr}
+        >
           <div className={`pair-grid ${layout === "interleaved" ? "interleaved" : ""} ${langMode !== "both" ? "single" : ""}`}>
             {langMode !== "ja" && (
               <div className="col-en">
@@ -94,6 +466,7 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
               </div>
             )}
           </div>
+          {renderBlockToolsAndNote(block)}
         </section>
       );
     }
@@ -121,7 +494,11 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
     );
 
     return (
-      <div className="reader-block" id={block.id}>
+      <div
+        className={`reader-block ${pinned ? "tools-pinned" : ""}`}
+        id={block.id}
+        data-highlight={hlAttr}
+      >
         <div className={`pair-grid ${layout === "interleaved" ? "interleaved" : ""} ${langMode !== "both" ? "single" : ""}`}>
           {langMode !== "ja" && (
             <div className="col-en">
@@ -156,6 +533,7 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
             </div>
           )}
         </div>
+        {!block.skip_translation && renderBlockToolsAndNote(block)}
       </div>
     );
   }
@@ -205,6 +583,9 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
               目次
             </button>
             <span className="reader-doc-title">{doc.metadata.title_en}</span>
+            {paperMeta && (paperMeta.visibility === "lab" || !paperMeta.isOwner) && (
+              <span className="owner-pill">共有 · {paperMeta.ownerName}</span>
+            )}
           </div>
 
           <div className="reader-controls">
@@ -266,13 +647,26 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
               </button>
             </div>
 
-            <a
-              className="btn btn-primary btn-sm"
-              href={`/api/papers/${paperId}/export.html`}
-              download
+            <button
+              type="button"
+              className={`toggle-pill ${showAnnotations ? "active" : ""}`}
+              onClick={() => setShowAnnotations((v) => !v)}
             >
-              HTML出力
-            </a>
+              メモ表示
+            </button>
+
+            {isOwner && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setRetranslateError(null);
+                  setRetranslateOpen(true);
+                }}
+              >
+                再翻訳
+              </button>
+            )}
           </div>
         </div>
       </header>
@@ -388,6 +782,20 @@ export function ReaderView({ paperId, onBack }: ReaderViewProps) {
         asset={modalAsset}
         onClose={() => setModalAsset(null)}
       />
+
+      {paperMeta && (
+        <RetranslateModal
+          open={retranslateOpen}
+          paperTitle={paperMeta.title}
+          initialStyle={paperMeta.translationStyle}
+          initialGlossaryId={paperMeta.glossaryId}
+          glossaries={glossariesQuery.data ?? []}
+          submitting={retranslatePaperMutation.isPending}
+          error={retranslateError}
+          onClose={() => setRetranslateOpen(false)}
+          onSubmit={(input) => retranslatePaperMutation.mutate(input)}
+        />
+      )}
     </div>
   );
 }

@@ -12,6 +12,7 @@ from paper2jp_worker.models import (
     DocumentBlock,
     DocumentIR,
     DocumentMetadata,
+    DocumentSection,
     GlossaryTerm,
     TranslationStyle,
 )
@@ -84,42 +85,31 @@ def _translate_with_math(
     return restore_math(translated, tokens)
 
 
-def run_paper_pipeline(
+def _translate_structured_content(
     *,
     paper_id: str,
-    pdf_path: Path,
-    asset_output_dir: Path,
-    parser: PdfParser,
+    title_en: str,
+    abstract_en: str,
+    page_count: int,
+    parser_backend: str,
+    sections: list[DocumentSection],
+    blocks: list[DocumentBlock],
+    assets: list[DocumentAsset],
     translator: Translator,
     translation_style: TranslationStyle,
     glossary: list[GlossaryTerm],
     history_window_size: int = 4,
     translation_concurrency: int = 4,
-    max_chunk_words: int = 160,
-    max_chunk_sentences: int = 4,
+    parse_sec: float = 0.0,
+    postprocess_sec: float = 0.0,
+    t_start: float | None = None,
     progress_cb: ProgressCallback | None = None,
 ) -> DocumentIR:
     def report(status: str, current: int, total: int, message: str) -> None:
         if progress_cb:
             progress_cb(status, current, total, message)
 
-    t_start = time.perf_counter()
-
-    report("parsing", 0, 1, "PDF構造を解析中...")
-    t_parse_start = time.perf_counter()
-    parsed = parser.parse(pdf_path, asset_output_dir)
-    parse_sec = time.perf_counter() - t_parse_start
-
-    t_post_start = time.perf_counter()
-    chunked_blocks = chunk_long_blocks(
-        parsed.blocks,
-        max_words=max_chunk_words,
-        max_sentences=max_chunk_sentences,
-    )
-    sections, sectioned_blocks = detect_sections_and_references(chunked_blocks)
-    linked_blocks, linked_assets = link_asset_references(sectioned_blocks, parsed.assets)
-    postprocess_sec = time.perf_counter() - t_post_start
-
+    start_time = t_start if t_start is not None else time.perf_counter()
     section_titles: dict[str, str] = {s.id: s.title_en for s in sections}
 
     # Exact-match cache for repeated short/identical strings (especially merged table headers).
@@ -128,7 +118,7 @@ def run_paper_pipeline(
     translation_calls = 0
     cache_hits = 0
     total_source_chars = 0
-    skipped_blocks = sum(1 for b in linked_blocks if b.skip_translation)
+    skipped_blocks = sum(1 for b in blocks if b.skip_translation)
 
     def count_call(text: str) -> None:
         nonlocal translation_calls, total_source_chars
@@ -137,9 +127,9 @@ def run_paper_pipeline(
 
     # Collect unique independent texts (title, abstract, headings, captions, table cells)
     # and translate them concurrently to exploit vLLM continuous batching.
-    base_context = f"論文タイトル: {parsed.title_en}"
-    if parsed.abstract_en.strip():
-        base_context += f"\n要旨: {parsed.abstract_en[:500]}"
+    base_context = f"論文タイトル: {title_en}"
+    if abstract_en.strip():
+        base_context += f"\n要旨: {abstract_en[:500]}"
 
     unique_jobs: dict[tuple[str, TranslationStyle], tuple[str, str]] = {}
 
@@ -151,14 +141,14 @@ def run_paper_pipeline(
         if key not in unique_jobs:
             unique_jobs[key] = (stripped, ctx)
 
-    if parsed.title_en.strip():
-        queue_unique(parsed.title_en, "学術論文のタイトル")
-    if parsed.abstract_en.strip():
-        queue_unique(parsed.abstract_en, f"論文タイトル: {parsed.title_en} / 要旨(Abstract)")
-    for b in linked_blocks:
+    if title_en.strip():
+        queue_unique(title_en, "学術論文のタイトル")
+    if abstract_en.strip():
+        queue_unique(abstract_en, f"論文タイトル: {title_en} / 要旨(Abstract)")
+    for b in blocks:
         if not b.skip_translation and b.kind == "heading":
             queue_unique(b.source_en, base_context)
-    for a in linked_assets:
+    for a in assets:
         if a.caption_en.strip():
             queue_unique(a.caption_en, f"{base_context}\n{a.label} のキャプション")
         if a.kind == "table":
@@ -170,7 +160,7 @@ def run_paper_pipeline(
                     if not is_numeric_only_cell(cell):
                         queue_unique(cell, f"{base_context}\n{a.label} の表セル")
 
-    seq_blocks = sum(1 for b in linked_blocks if not b.skip_translation and b.kind != "heading")
+    seq_blocks = sum(1 for b in blocks if not b.skip_translation and b.kind != "heading")
     total_units = max(1, len(unique_jobs) + seq_blocks)
     completed = 0
 
@@ -239,15 +229,14 @@ def run_paper_pipeline(
             return exact_cache[key]
         return ""
 
-    title_ja = lookup_cached(parsed.title_en)
-    abstract_ja = lookup_cached(parsed.abstract_en)
-    # Exclude title and abstract from table/cell duplicate hit metric conceptually (both use cache)
+    title_ja = lookup_cached(title_en)
+    abstract_ja = lookup_cached(abstract_en)
 
     history: list[tuple[str, str]] = []
     translated_blocks: list[DocumentBlock] = []
     section_ja_by_id: dict[str, str] = {}
 
-    for block in linked_blocks:
+    for block in blocks:
         if block.skip_translation:
             translated_blocks.append(block)
             continue
@@ -286,7 +275,7 @@ def run_paper_pipeline(
     ]
 
     translated_assets: list[DocumentAsset] = []
-    for asset in linked_assets:
+    for asset in assets:
         caption_ja = lookup_cached(asset.caption_en) if asset.caption_en.strip() else ""
         headers_ja: list[str] = []
         rows_ja: list[list[str]] = []
@@ -308,14 +297,13 @@ def run_paper_pipeline(
         )
 
     translate_sec = time.perf_counter() - t_translate_start
-    total_sec = time.perf_counter() - t_start
-    # Subtract the initial 1 lookup per unique item so cache_hits reflects *saved* duplicate calls.
+    total_sec = time.perf_counter() - start_time
     saved_duplicates = max(0, cache_hits - len(unique_jobs))
     logger.info(
         "[timing] paper=%s pages=%d parse=%.2fs post=%.3fs translate=%.2fs total=%.2fs "
         "calls=%d unique_batch=%d dedup_saved=%d skipped_blocks=%d chars=%d",
         paper_id,
-        parsed.page_count,
+        page_count,
         parse_sec,
         postprocess_sec,
         translate_sec,
@@ -331,12 +319,12 @@ def run_paper_pipeline(
         schema_version="1.0",
         paper_id=paper_id,
         metadata=DocumentMetadata(
-            title_en=parsed.title_en,
+            title_en=title_en,
             title_ja=title_ja,
-            abstract_en=parsed.abstract_en,
+            abstract_en=abstract_en,
             abstract_ja=abstract_ja,
-            page_count=parsed.page_count,
-            parser_backend=parsed.parser_backend,
+            page_count=page_count,
+            parser_backend=parser_backend,
             translator_backend=translator.backend_name,
             translation_model=translator.model_name,
             translation_style=translation_style,
@@ -344,4 +332,169 @@ def run_paper_pipeline(
         sections=updated_sections,
         blocks=translated_blocks,
         assets=translated_assets,
+    )
+
+
+def translate_document_ir(
+    *,
+    doc_ir: DocumentIR,
+    translator: Translator,
+    translation_style: TranslationStyle,
+    glossary: list[GlossaryTerm],
+    history_window_size: int = 4,
+    translation_concurrency: int = 4,
+    progress_cb: ProgressCallback | None = None,
+) -> DocumentIR:
+    """Re-translate an existing DocumentIR in place, preserving all block_ids and mentions."""
+    return _translate_structured_content(
+        paper_id=doc_ir.paper_id,
+        title_en=doc_ir.metadata.title_en,
+        abstract_en=doc_ir.metadata.abstract_en,
+        page_count=doc_ir.metadata.page_count,
+        parser_backend=doc_ir.metadata.parser_backend,
+        sections=doc_ir.sections,
+        blocks=doc_ir.blocks,
+        assets=doc_ir.assets,
+        translator=translator,
+        translation_style=translation_style,
+        glossary=glossary,
+        history_window_size=history_window_size,
+        translation_concurrency=translation_concurrency,
+        progress_cb=progress_cb,
+    )
+
+
+def retranslate_single_block(
+    *,
+    doc_ir: DocumentIR,
+    target_block_id: str,
+    translator: Translator,
+    translation_style: TranslationStyle,
+    glossary: list[GlossaryTerm],
+    custom_context: str | None = None,
+    history_window_size: int = 4,
+    progress_cb: ProgressCallback | None = None,
+) -> DocumentIR:
+    """Re-translate exactly one block inside doc_ir while preserving all block_ids."""
+    target_idx: int | None = None
+    for idx, block in enumerate(doc_ir.blocks):
+        if block.id == target_block_id:
+            target_idx = idx
+            break
+
+    if target_idx is None:
+        raise ValueError(f"Block not found: {target_block_id}")
+
+    target_block = doc_ir.blocks[target_idx]
+    if target_block.skip_translation:
+        raise ValueError(f"Block is marked skip_translation: {target_block_id}")
+
+    if progress_cb:
+        progress_cb("translating", 0, 1, "指定ブロックを再翻訳中...")
+
+    history: list[tuple[str, str]] = []
+    if target_block.kind == "paragraph" and history_window_size > 0:
+        for prev in doc_ir.blocks[:target_idx]:
+            if prev.kind == "paragraph" and not prev.skip_translation and prev.target_ja.strip():
+                history.append((prev.source_en, prev.target_ja))
+        history = history[-history_window_size:]
+
+    section_titles = {s.id: s.title_en for s in doc_ir.sections}
+    ctx_parts = [f"論文タイトル: {doc_ir.metadata.title_en}"]
+    if doc_ir.metadata.abstract_en.strip():
+        ctx_parts.append(f"要旨: {doc_ir.metadata.abstract_en[:500]}")
+    sec_title = section_titles.get(target_block.section_id or "", "")
+    if sec_title:
+        ctx_parts.append(f"現在のセクション: {sec_title}")
+    if custom_context and custom_context.strip():
+        ctx_parts.append(f"追加指示・コンテキスト: {custom_context.strip()}")
+    context = "\n".join(ctx_parts)
+
+    new_target_ja = _translate_with_math(
+        translator,
+        target_block.source_en,
+        style=translation_style,
+        context=context,
+        history=history if history else None,
+        glossary=glossary,
+    )
+
+    updated_blocks = list(doc_ir.blocks)
+    updated_blocks[target_idx] = target_block.model_copy(update={"target_ja": new_target_ja})
+
+    updated_sections = list(doc_ir.sections)
+    if target_block.kind == "heading":
+        updated_sections = [
+            s.model_copy(update={"title_ja": new_target_ja})
+            if s.block_id == target_block.id
+            or (target_block.section_id and s.id == target_block.section_id)
+            else s
+            for s in doc_ir.sections
+        ]
+
+    if progress_cb:
+        progress_cb("translating", 1, 1, "指定ブロックの再翻訳が完了")
+
+    return doc_ir.model_copy(
+        update={
+            "sections": updated_sections,
+            "blocks": updated_blocks,
+        }
+    )
+
+
+def run_paper_pipeline(
+    *,
+    paper_id: str,
+    pdf_path: Path,
+    asset_output_dir: Path,
+    parser: PdfParser,
+    translator: Translator,
+    translation_style: TranslationStyle,
+    glossary: list[GlossaryTerm],
+    history_window_size: int = 4,
+    translation_concurrency: int = 4,
+    max_chunk_words: int = 160,
+    max_chunk_sentences: int = 4,
+    progress_cb: ProgressCallback | None = None,
+) -> DocumentIR:
+    def report(status: str, current: int, total: int, message: str) -> None:
+        if progress_cb:
+            progress_cb(status, current, total, message)
+
+    t_start = time.perf_counter()
+
+    report("parsing", 0, 1, "PDF構造を解析中...")
+    t_parse_start = time.perf_counter()
+    parsed = parser.parse(pdf_path, asset_output_dir)
+    parse_sec = time.perf_counter() - t_parse_start
+
+    t_post_start = time.perf_counter()
+    chunked_blocks = chunk_long_blocks(
+        parsed.blocks,
+        max_words=max_chunk_words,
+        max_sentences=max_chunk_sentences,
+    )
+    sections, sectioned_blocks = detect_sections_and_references(chunked_blocks)
+    linked_blocks, linked_assets = link_asset_references(sectioned_blocks, parsed.assets)
+    postprocess_sec = time.perf_counter() - t_post_start
+
+    return _translate_structured_content(
+        paper_id=paper_id,
+        title_en=parsed.title_en,
+        abstract_en=parsed.abstract_en,
+        page_count=parsed.page_count,
+        parser_backend=parsed.parser_backend,
+        sections=sections,
+        blocks=linked_blocks,
+        assets=linked_assets,
+        translator=translator,
+        translation_style=translation_style,
+        glossary=glossary,
+        history_window_size=history_window_size,
+        translation_concurrency=translation_concurrency,
+        parse_sec=parse_sec,
+        postprocess_sec=postprocess_sec,
+        t_start=t_start,
+        progress_cb=progress_cb,
     )

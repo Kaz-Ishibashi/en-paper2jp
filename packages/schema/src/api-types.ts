@@ -35,16 +35,24 @@ export const UserSummarySchema = z.object({
 });
 export type UserSummary = z.infer<typeof UserSummarySchema>;
 
+export const HighlightColorSchema = z.enum(["none", "yellow", "teal", "rose", "blue"]);
+export type HighlightColor = z.infer<typeof HighlightColorSchema>;
+
+export const JobTypeSchema = z.enum(["full", "block"]);
+export type JobType = z.infer<typeof JobTypeSchema>;
+
 export const CreateGlossaryInputSchema = z.object({
   name: z.string().trim().min(1).max(100),
   domain: GlossaryDomainSchema.default("general"),
   description: z.string().max(400).default(""),
+  visibility: VisibilitySchema.optional(),
 });
 
 export const UpdateGlossaryInputSchema = z.object({
   name: z.string().trim().min(1).max(100).optional(),
   domain: GlossaryDomainSchema.optional(),
   description: z.string().max(400).optional(),
+  visibility: VisibilitySchema.optional(),
 });
 
 export const CreateGlossaryEntryInputSchema = z.object({
@@ -73,6 +81,9 @@ export const GlossarySummarySchema = z.object({
   domain: GlossaryDomainSchema,
   description: z.string(),
   visibility: VisibilitySchema,
+  ownerId: z.string().uuid(),
+  ownerName: z.string(),
+  isOwner: z.boolean(),
   entryCount: z.number().int().nonnegative(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -87,12 +98,43 @@ export type GlossaryDetail = z.infer<typeof GlossaryDetailSchema>;
 export const UpdatePaperInputSchema = z.object({
   title: z.string().trim().min(1).max(300).optional(),
   isFavorite: z.boolean().optional(),
+  visibility: VisibilitySchema.optional(),
   tags: z.array(z.string().trim().min(1).max(40)).max(20).optional(),
+});
+
+export const BlockAnnotationSchema = z.object({
+  id: z.string().uuid(),
+  paperId: z.string().uuid(),
+  userId: z.string().uuid(),
+  blockId: z.string(),
+  color: HighlightColorSchema,
+  noteMd: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type BlockAnnotation = z.infer<typeof BlockAnnotationSchema>;
+
+export const UpsertAnnotationInputSchema = z.object({
+  color: HighlightColorSchema.default("none"),
+  noteMd: z.string().max(10000).default(""),
+});
+
+export const RetranslatePaperInputSchema = z.object({
+  translationStyle: TranslationStyleSchema.optional(),
+  glossaryId: z.string().uuid().nullable().optional(),
+});
+
+export const RetranslateBlockInputSchema = z.object({
+  translationStyle: TranslationStyleSchema.optional(),
+  glossaryId: z.string().uuid().nullable().optional(),
+  customContext: z.string().trim().max(1000).optional(),
 });
 
 export const JobSummarySchema = z.object({
   id: z.string().uuid(),
   paperId: z.string().uuid(),
+  jobType: JobTypeSchema,
+  targetBlockId: z.string().nullable(),
   status: PaperStatusSchema,
   progressCurrent: z.number().int().nonnegative(),
   progressTotal: z.number().int().nonnegative(),
@@ -116,6 +158,9 @@ export const PaperSummarySchema = z.object({
   glossaryName: z.string().nullable(),
   isFavorite: z.boolean(),
   visibility: VisibilitySchema,
+  ownerId: z.string().uuid(),
+  ownerName: z.string(),
+  isOwner: z.boolean(),
   errorMessage: z.string().nullable(),
   tags: z.array(z.string()),
   latestJob: JobSummarySchema.nullable(),

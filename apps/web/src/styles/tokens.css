@@ -31,6 +31,15 @@
   --status-failed-bg: #fbeaea;
   --status-failed-ink: #8b1e1e;
 
+  --hl-yellow-bg: #fdf6dc;
+  --hl-yellow-border: #e4cc73;
+  --hl-teal-bg: #e8f3f2;
+  --hl-teal-border: #8ebcb9;
+  --hl-rose-bg: #faecec;
+  --hl-rose-border: #dfb0b0;
+  --hl-blue-bg: #ebf2fa;
+  --hl-blue-border: #a6c1e0;
+
   --font-sans: "Inter", "Noto Sans JP", "Hiragino Kaku Gothic ProN", "Yu Gothic", system-ui, sans-serif;
   --font-serif: "Source Serif 4", Georgia, "Times New Roman", serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
